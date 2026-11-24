@@ -16,6 +16,7 @@ import contextlib
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -1936,6 +1937,24 @@ def diagnose() -> int:
 WINDOW_ONLY_CHECKS = {"webview2", "webkitgtk"}
 
 
+def _stop_on_termination_signals() -> None:
+    """Make SIGTERM and SIGHUP stop the service the way Ctrl+C does.
+
+    The service runs in a session of its own, so a launcher killed by the default
+    SIGTERM (`systemctl stop`, `kill`, a logout or shutdown) leaves it behind, still
+    holding its port and the GPU. Only the main thread may install handlers; anywhere
+    else this is a no-op.
+    """
+    def interrupt(_signal_number: int, _frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    for name in ("SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)  # SIGHUP does not exist on Windows
+        if number is not None:
+            with contextlib.suppress(ValueError, OSError):
+                signal.signal(number, interrupt)
+
+
 def headless() -> int:
     """First-run setup and the service, with no window: what a person gets from the first
     launch, minus the UI. For the release pipeline's acceptance run, which installs the
@@ -2030,6 +2049,7 @@ def headless() -> int:
     with contextlib.suppress(Exception):
         shortcuts.ensure()
 
+    _stop_on_termination_signals()
     try:
         unanswered_since: float | None = None
         while True:
