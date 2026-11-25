@@ -1239,7 +1239,7 @@ class Launcher:
 
             action = self.service.start if kind == "start" else self.service.restart
             action(on_wait=lambda seconds: self._set_step(heading, None, detail, seconds))
-            self.service.watch(self._service_lost)
+            self.service.watch(self._service_lost, on_restarted=self._service_restarted)
             self.reload_window()
         except Exception as exc:
             log.exception("tray: %s failed", kind)
@@ -1291,19 +1291,33 @@ class Launcher:
             _restore_user_settings(kept)
             self.service.start(on_wait=lambda seconds: self._set_step(
                 "Starting the service", None, "loading the GPU runtime", seconds))
-            self.service.watch(self._service_lost)
+            self.service.watch(self._service_lost, on_restarted=self._service_restarted)
             self.reload_window()
             log.info("repair: finished")
         except Exception as exc:
             log.exception("repair failed")
             self._present_bootstrap_failure(exc, setting_up=True)
 
-    def _service_lost(self, detail: str) -> None:
-        """The backend went away after it had started.
+    def _service_restarted(self, detail: str, attempt: int, limit: int) -> None:
+        """The backend died and was started again; say so, because its state is gone."""
+        message = (
+            f"The backend service stopped ({detail}) and was started again "
+            f"(automatic restart {attempt} of {limit}).\n\n"
+            "A model that was loaded has to be loaded again. "
+            f"What it printed before stopping is kept in {config.log_dir() / service_manager.CRASH_LOG}."
+        )
+        log.warning("service restarted: %s", message.replace("\n", " "))
+        self.reload_window()
+        # Deferred, so the page is loading again by the time it shows and the alert
+        # does not hold up this thread.
+        self._js(f"setTimeout(function () {{ alert({_js_string(message)}); }}, 3000)")
 
-        Said plainly rather than restarted automatically: something that just crashed
-        usually crashes again, and a silent restart loop hides the reason. The log
-        keeps whatever it printed on the way out.
+    def _service_lost(self, detail: str) -> None:
+        """The backend went away after it had started and could not be kept up.
+
+        It was started again automatically up to service_manager.MAX_AUTO_RESTARTS
+        times (see ServiceManager.watch); reaching here means that did not hold, so
+        it is said plainly. The log keeps whatever it printed on the way out.
         """
         log.warning("service lost: %s", detail)
         message = (
@@ -1553,7 +1567,7 @@ class Launcher:
                 )
             )
 
-            self.service.watch(self._service_lost)
+            self.service.watch(self._service_lost, on_restarted=self._service_restarted)
 
             # The starter model, before the interface, so the first time the window
             # opens there is something in the list to load. Once per machine, and it

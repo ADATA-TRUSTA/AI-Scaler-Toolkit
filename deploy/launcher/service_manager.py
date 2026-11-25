@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -146,6 +147,15 @@ _CTRL_C_HELPER = "; ".join([
 # conversation Strata would have saved is lost and the server stays. 10 s of margin.
 STOP_SECONDS = 130.0
 GRACEFUL_STOP_SECONDS = STOP_SECONDS
+
+# A service that dies on its own is started again this many times in a row; after that
+# the window says so and the user decides. Two, not more: a crash that repeats right
+# away is not a fluke, and a loop of restarts only delays seeing the reason.
+MAX_AUTO_RESTARTS = 2
+# A service that then stays up this long was a fluke after all, so the count starts over.
+RESTART_RESET_SECONDS = 300.0
+# What the service printed before it died. service.log is rewritten by every start.
+CRASH_LOG = "service.crashed.log"
 
 # How long to wait for POST /inference/unload_model. It aborts a running generation
 # first, so it usually answers in seconds, but a big model's unload has taken longer.
@@ -632,7 +642,9 @@ class ServiceManager:
         )
 
     def watch(self, on_lost: Callable[[str], None], interval: float = 10.0,
-              on_tick: Callable[[PortStatus], None] | None = None) -> None:
+              on_tick: Callable[[PortStatus], None] | None = None,
+              on_restarted: Callable[[str, int, int], None] | None = None,
+              max_restarts: int = MAX_AUTO_RESTARTS) -> None:
         """Notice if the service goes away after it started.
 
         Starting it is checked carefully and then never looked at again, which means a
@@ -642,6 +654,13 @@ class ServiceManager:
         automatic restart of something that just crashed usually crashes again and
         buries the reason.
 
+        That was the first answer and it is now the second. A service that dies is
+        started once more, at most MAX_AUTO_RESTARTS times in a row (the count starts
+        over after RESTART_RESET_SECONDS of staying up), and what it printed is kept
+        in CRASH_LOG and in the launcher log first, so the reason is not buried. Only
+        when that is used up is on_lost called. Whatever was loaded in the dead
+        service is gone; on_restarted says so.
+
         on_tick receives the status on every poll, whatever it is. This loop is already
         asking the question the tray's status line displays, so anything that wants to
         stay in step with it can do so here for free rather than probing again.
@@ -650,6 +669,8 @@ class ServiceManager:
             return
 
         def loop() -> None:
+            used = 0
+            up_since = time.monotonic()
             while not self._watch_stop.wait(interval):
                 status = self.status()
                 if on_tick is not None:
@@ -674,6 +695,13 @@ class ServiceManager:
                 detail = (f"it exited with code {code}" if code is not None
                           else "it stopped answering")
                 log.warning("the service is no longer responding: %s", detail)
+                if time.monotonic() - up_since > RESTART_RESET_SECONDS:
+                    used = 0
+                if used < max_restarts and not self._watch_stop.is_set():
+                    used += 1
+                    if self._restart_after_loss(detail, used, max_restarts, on_restarted):
+                        up_since = time.monotonic()
+                        continue
                 with contextlib.suppress(Exception):
                     on_lost(detail)
                 return
@@ -682,6 +710,33 @@ class ServiceManager:
         self._watch_thread = threading.Thread(target=loop, name="service-watch", daemon=True)
         self._watch_thread.start()
         log.info("watching the service every %.0fs", interval)
+
+    def _restart_after_loss(self, detail: str, attempt: int, limit: int,
+                            on_restarted: Callable[[str, int, int], None] | None) -> bool:
+        """Start the service again after it died. Whether it is answering now."""
+        service_log = config.log_dir() / SERVICE_LOG
+        tail = _log_tail(service_log, lines=30)
+        log.warning("restarting the service (%d of %d) after: %s\n%s",
+                    attempt, limit, detail, tail)
+        with contextlib.suppress(OSError):
+            shutil.copyfile(service_log, config.log_dir() / CRASH_LOG)
+        try:
+            # The old process is gone or deaf; make sure nothing still holds the port.
+            # Not stop(): that also ends this watch, and the process is not answering
+            # so there is nothing worth unloading gracefully.
+            if self._process is not None and self._process.poll() is None:
+                terminate_pid(self._process.pid)
+            self.start()
+        except Exception:
+            log.exception("restarting the service failed")
+            return False
+        if self._watch_stop.is_set():
+            return False
+        log.info("the service is back (restart %d of %d)", attempt, limit)
+        if on_restarted is not None:
+            with contextlib.suppress(Exception):
+                on_restarted(detail, attempt, limit)
+        return True
 
     def unwatch(self) -> None:
         self._watch_stop.set()
