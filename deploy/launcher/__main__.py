@@ -1048,7 +1048,13 @@ class Launcher:
                  "compact" if self._compact else "expanded", content[0], content[1])
         state.set(key, list(content))
 
-    def reload_window(self) -> None:
+    def reload_window(self, marker: str = "") -> None:
+        """Load the interface again.
+
+        `marker` is added to the address, for a reload that has to be seen as one: pywebview
+        never reports the page loaded again when asked for the address it already shows
+        (WebView2), after which evaluate_js refuses to run at all.
+        """
         if self.window is None:
             return
         compact = self._starts_compact()
@@ -1058,6 +1064,8 @@ class Launcher:
         # Sized before the page loads rather than after, so the interface does not
         # appear at the setup window's size and then jump.
         self.set_window_size(interface_size(compact))
+        if marker:
+            url += ("&" if "?" in url else "?") + marker
         log.info("loading %s", url)
         self.window.load_url(url)
 
@@ -1307,10 +1315,36 @@ class Launcher:
             f"What it printed before stopping is kept in {config.log_dir() / service_manager.CRASH_LOG}."
         )
         log.warning("service restarted: %s", message.replace("\n", " "))
-        self.reload_window()
-        # Deferred, so the page is loading again by the time it shows and the alert
-        # does not hold up this thread.
-        self._js(f"setTimeout(function () {{ alert({_js_string(message)}); }}, 3000)")
+        # A banner in the page, not alert(): on Linux WebKitGTK shows alert() as a modal
+        # dialog, and with one open Quit never finished -- the launcher stayed alive and
+        # kept the service.
+        #
+        # Pushed once the new page reports loaded: pywebview refuses to run a script while it
+        # is loading, and one sent right after load_url would run in the page being replaced.
+        script = (
+            "var b=document.createElement('div');"
+            "b.style.cssText='position:fixed;top:0;left:0;right:0;z-index:2147483647;"
+            "padding:10px 14px;background:#fff3cd;color:#664d03;font:13px sans-serif;"
+            "white-space:pre-wrap;cursor:pointer;border-bottom:1px solid #ffecb5';"
+            f"b.textContent={_js_string(message + chr(10) + chr(10) + 'Click to dismiss.')};"
+            "b.onclick=function(){b.remove()};document.body.appendChild(b);"
+        )
+        window = self.window
+        if window is None:
+            return
+        self.reload_window(marker=f"restarted={attempt}")
+
+        def show() -> None:
+            try:
+                if not window.events.loaded.wait(60):
+                    log.warning("the page did not finish loading; no restart notice")
+                    return
+                window.evaluate_js(script + "true")
+                log.info("shown the restart notice in the window")
+            except Exception:
+                log.exception("could not show the restart notice")
+
+        threading.Thread(target=show, name="restart-notice", daemon=True).start()
 
     def _service_lost(self, detail: str) -> None:
         """The backend went away after it had started and could not be kept up.
@@ -1326,6 +1360,19 @@ class Launcher:
             "it again. "
             f"What it printed before stopping is in {config.log_dir() / 'service.log'}."
         )
+        crashed = config.log_dir() / service_manager.CRASH_LOG
+        if crashed.is_file():
+            # service.log is rewritten by every start; the first crash's output is here.
+            message += f"\n\nWhat the one before it printed is in {crashed}."
+        # showError belongs to the launcher's own page. Called while the interface is
+        # showing -- the usual case -- it is not defined there, and this said nothing:
+        # the window just stopped working, which is what F-0092 reported.
+        window = self.window
+        if window is None:
+            return
+        with contextlib.suppress(Exception):
+            window.load_url(str(UI_DIR / "progress.html"))
+            window.events.loaded.wait(15)
         self._js(f"window.showError({_js_string(message)})")
 
     def _publish_phases(self, phases) -> None:
