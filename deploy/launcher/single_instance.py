@@ -36,6 +36,10 @@ PORT = 48571
 HELLO = b"ai-scaler-toolkit/1 activate\n"
 QUIT = b"ai-scaler-toolkit/1 quit\n"
 ACK = b"ai-scaler-toolkit/1 ok\n"
+# Answered by a copy that has no window to bring forward (--headless). A launch told
+# ACK believes a window came to the front; told this, it knows nothing will appear and
+# can say so, instead of the second click looking like it did nothing at all.
+ACK_WINDOWLESS = b"ai-scaler-toolkit/1 ok windowless\n"
 # Answered while this copy is on its way out. A launch that arrives then must not be
 # told "already running, I will come forward" -- the copy answering is closing and will
 # not come forward, so the click did nothing and the user had to click again.
@@ -50,9 +54,10 @@ _HANDOVER = 20.0
 
 class _Listener(threading.Thread):
     def __init__(self, server: socket.socket, on_activate: Callable[[], None],
-                 on_quit: Callable[[], None] | None) -> None:
+                 on_quit: Callable[[], None] | None, windowless: bool = False) -> None:
         super().__init__(name="single-instance", daemon=True)
         self._server = server
+        self._windowless = windowless
         self._on_activate = on_activate
         self._on_quit = on_quit
         self._stop = threading.Event()
@@ -74,7 +79,7 @@ class _Listener(threading.Thread):
                         conn.sendall(BYE)
                         log.info("a launch arrived while closing; told it to wait")
                         continue
-                    conn.sendall(ACK)
+                    conn.sendall(ACK_WINDOWLESS if self._windowless else ACK)
                 except OSError:
                     continue
             if message == QUIT and self._on_quit:
@@ -115,29 +120,42 @@ def begin_quitting() -> None:
 
 
 def _ask_running_instance() -> str:
-    """"raised" if a copy took over, "closing" if one is on its way out, else "none"."""
+    """"raised" if a copy took over, "windowless" if one is running with no window to
+    show, "closing" if one is on its way out, else "none"."""
     try:
         with socket.create_connection((HOST, PORT), timeout=_TIMEOUT) as client:
             client.sendall(HELLO)
-            answer = client.recv(max(len(ACK), len(BYE)))
+            answer = client.recv(max(len(ACK), len(ACK_WINDOWLESS), len(BYE)))
     except OSError:
         return "none"
     if answer == ACK:
         return "raised"
+    if answer == ACK_WINDOWLESS:
+        return "windowless"
     if answer == BYE:
         return "closing"
     return "none"
 
 
+# What the running copy said when acquire() last returned False: "raised" (a window came
+# forward) or "windowless" (a --headless copy, nothing to show). Read by the launch that
+# is about to exit, to decide whether it owes the user a message.
+existing_instance: str | None = None
+
+
 def acquire(on_activate: Callable[[], None],
-            on_quit: Callable[[], None] | None = None) -> bool:
+            on_quit: Callable[[], None] | None = None,
+            windowless: bool = False) -> bool:
     """Claim the single-instance slot.
 
     True means this process owns it and should carry on starting. False means another
-    copy is already running, has been asked to show its window, and this process should
-    exit quietly. `on_quit` is what a "quit" request runs; without one it is ignored.
+    copy is already running and this process should exit; `existing_instance` says
+    whether that copy raised its window or has none to raise, in which case the caller
+    should say so. `on_quit` is what a "quit" request runs; without one it is ignored.
+    `windowless` marks this copy as one with no window to bring forward.
     """
-    global _listener
+    global _listener, existing_instance
+    existing_instance = None
 
     deadline = time.monotonic() + _HANDOVER
     while True:
@@ -160,6 +178,11 @@ def acquire(on_activate: Callable[[], None],
         answer = _ask_running_instance()
         if answer == "raised":
             log.info("already running; asked the existing window to come forward")
+            existing_instance = "raised"
+            return False
+        if answer == "windowless":
+            log.info("already running without a window (--headless); nothing to bring forward")
+            existing_instance = "windowless"
             return False
         if answer == "closing" and time.monotonic() < deadline:
             # It is going away. Waiting for it is what the person who just clicked
@@ -177,7 +200,7 @@ def acquire(on_activate: Callable[[], None],
         return True
 
     server.listen(4)
-    _listener = _Listener(server, on_activate, on_quit)
+    _listener = _Listener(server, on_activate, on_quit, windowless)
     _listener.start()
     log.info("single-instance guard held on %s:%d", HOST, PORT)
     return True

@@ -1715,8 +1715,11 @@ class Launcher:
         except Exception as exc:
             self._js(f"window.showError({_js_string(str(exc))})")
 
-    def _notify(self, title: str, message: str) -> None:
+    def _notify(self, title: str, message: str, wait: bool = False) -> None:
         """Say it in a dialog the reader has to dismiss.
+
+        `wait` holds the caller until the dialog is dismissed, for a process that is
+        about to exit: a daemon thread's message box dies with it, unseen.
 
         This was a tray balloon, and a balloon is not an answer: Windows suppresses
         them under focus assist, per-application notification settings, and during
@@ -1766,6 +1769,9 @@ class Launcher:
         # are raised from menu callbacks, which pystray runs on the thread that also
         # serves the tray icon -- so a dialog left on screen made the whole tray
         # unresponsive, with no menu until someone found the dialog and dismissed it.
+        if wait:
+            show()
+            return
         threading.Thread(target=show, name="notify", daemon=True).start()
 
     # ------------------------------------------------------------------ exit
@@ -1984,7 +1990,7 @@ def headless() -> int:
     except OSError:
         log.exception("could not prepare a writable payload at %s", config.working_payload_dir())
 
-    if not single_instance.acquire(lambda: None):
+    if not single_instance.acquire(lambda: None, windowless=True):
         log.error("headless: another copy is already running")
         return 2
     maintenance.old_window_environment()
@@ -2117,6 +2123,18 @@ def main(argv: list[str] | None = None) -> int:
     launcher = Launcher()
     if not single_instance.acquire(launcher.show_window, on_quit=launcher.quit):
         log.info("another copy is already running; exiting")
+        if single_instance.existing_instance == "windowless":
+            # A --headless copy has no window to raise, so without this the launch
+            # ends with nothing on screen and reads as a click that did nothing.
+            launcher._notify(
+                "Already running",
+                f"{config.APP_TITLE} is already running in the background without a "
+                "window (started with --headless).\n\n"
+                "Stop that copy first (end its \"launcher --headless\" process, or "
+                "press Ctrl+C in the terminal that started it), then open the "
+                "application again to get the window.",
+                wait=True,
+            )
         return 0
 
     # Also before anything reads a path. Inside an AppImage the payload is mounted
