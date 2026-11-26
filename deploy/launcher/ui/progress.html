@@ -115,7 +115,8 @@
 
   #error { display: none; margin-top: 20px; padding: 14px 16px; border-radius: 9px;
            border: 1px solid #d9534f; color: #d9534f; font-size: 13.5px;
-           white-space: pre-wrap; max-height: 240px; overflow: auto; user-select: text; }
+           white-space: pre-wrap; overflow-wrap: anywhere; max-height: 240px; overflow: auto;
+           user-select: text; }
   #error.show { display: block; }
 
   /* Setup that cannot go on. Everything that reads as still working is stopped --
@@ -329,6 +330,20 @@
     document.getElementById("setup").style.display = "none";
     document.getElementById("done-sub").textContent = summary || "";
     document.getElementById("done").classList.add("show");
+  };
+
+  // The service died after setup was long over. This page is only the surface for the
+  // message, so nothing that belongs to starting up -- the step, the bar, the clock --
+  // may stay on it, or it reads as a start that is still going.
+  window.showStopped = function (message) {
+    document.getElementById("heading").textContent = "AI Scaler Toolkit stopped";
+    ["sub", "phases", "phase-names", "note"].forEach(function (id) {
+      document.getElementById(id).hidden = true;
+    });
+    document.querySelector(".step").style.display = "none";
+    document.getElementById("track").style.display = "none";
+    document.querySelector(".meta").style.display = "none";
+    window.showError(message);
   };
 
   window.showError = function (message, fatal) {

@@ -1375,7 +1375,7 @@ class Launcher:
         with contextlib.suppress(Exception):
             window.load_url(str(UI_DIR / "progress.html"))
             window.events.loaded.wait(15)
-        self._js(f"window.showError({_js_string(message)})")
+        self._js(f"window.showStopped({_js_string(message)})")
 
     def _publish_phases(self, phases) -> None:
         """Send the step list once, with the steps this machine will skip left out.
