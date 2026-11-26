@@ -1064,8 +1064,10 @@ class Launcher:
         # Sized before the page loads rather than after, so the interface does not
         # appear at the setup window's size and then jump.
         self.set_window_size(interface_size(compact))
-        if marker:
-            url += ("&" if "?" in url else "?") + marker
+        # Always unique, so every reload is a different address as far as pywebview can
+        # tell (the tray's Restart and Repair reload the same one).
+        marker = marker or f"reload={int(time.time() * 1000)}"
+        url += ("&" if "?" in url else "?") + marker
         log.info("loading %s", url)
         self.window.load_url(url)
 

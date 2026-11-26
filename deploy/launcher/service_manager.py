@@ -726,6 +726,11 @@ class ServiceManager:
             # so there is nothing worth unloading gracefully.
             if self._process is not None and self._process.poll() is None:
                 terminate_pid(self._process.pid)
+                # The port is released a moment after the process is gone; starting
+                # at once found it still taken and gave up (seen with a frozen service).
+                deadline = time.monotonic() + 15.0
+                while self.status() != "free" and time.monotonic() < deadline:
+                    time.sleep(0.5)
             self.start()
         except Exception:
             log.exception("restarting the service failed")
