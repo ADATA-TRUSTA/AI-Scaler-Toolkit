@@ -111,7 +111,25 @@
   button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   button.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
   button.primary:hover:not(:disabled) { background: var(--accent); filter: brightness(1.08); }
+  button.danger { background: var(--err); border-color: var(--err); color: #fff; }
+  button.danger:hover:not(:disabled) { background: var(--err); filter: brightness(1.08); }
   button:disabled { opacity: 0.5; cursor: default; box-shadow: none; }
+
+  /* The question before something that cannot be undone with a click. The browser's own
+     confirm would do the job, and says "127.0.0.1:<port> says" over it, in the system's
+     language, with buttons that read OK and Cancel whatever they are about to do. This one
+     is the page's own: a short title, the facts as lines, and a button named for the act. */
+  dialog.confirm {
+    width: min(440px, calc(100% - 48px)); padding: 22px 24px 18px;
+    border: 1px solid var(--line); border-radius: 12px;
+    background: var(--bg); color: var(--fg);
+    box-shadow: 0 18px 50px rgba(0, 0, 0, 0.28);
+  }
+  dialog.confirm::backdrop { background: rgba(10, 12, 16, 0.45); }
+  dialog.confirm h3 { margin: 0 0 10px; font-size: 16.5px; font-weight: 620; letter-spacing: -0.005em; }
+  dialog.confirm ul { margin: 0; padding: 0 0 0 18px; color: var(--muted); font-size: 13.5px; line-height: 1.55; }
+  dialog.confirm li { margin: 5px 0; }
+  dialog.confirm .confirm-actions { display: flex; justify-content: flex-end; gap: 10px; margin-top: 20px; }
   button.link {
     border: 0; background: none; color: var(--accent); padding: 8px 4px;
     box-shadow: none; font-weight: inherit;
@@ -402,6 +420,17 @@
   </div>
 </main>
 
+<dialog class="confirm" id="confirm" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <h3 id="confirm-title"></h3>
+    <ul id="confirm-lines"></ul>
+    <div class="confirm-actions">
+      <button type="submit" value="cancel" id="confirm-cancel">Cancel</button>
+      <button type="submit" value="ok" id="confirm-ok" class="primary">OK</button>
+    </div>
+  </form>
+</dialog>
+
 <script>
   // The page background is the shipped brand's own, read from the stylesheet that
   // came with this payload. Only the background: the brand's action colour is a
@@ -418,6 +447,53 @@
   }
 
   function el(id) { return document.getElementById(id); }
+
+  // Asks, and answers with a promise: true to go ahead. opts: title, lines (what to know),
+  // confirm (the button, named for what it does), danger (red, and Cancel is what Enter
+  // reaches), single (only an OK: for telling, not asking). Escape and a click outside
+  // cancel. Where the page has no <dialog> -- an old embedded browser -- the browser's own
+  // confirm asks the same question, so nothing goes unasked.
+  function confirmDialog(opts) {
+    return new Promise(function (resolve) {
+      var dlg = el("confirm");
+      if (!dlg || typeof dlg.showModal !== "function") {
+        var plain = [opts.title].concat(opts.lines || []).join("\n\n");
+        if (opts.single) { window.alert(plain); resolve(true); } else { resolve(window.confirm(plain)); }
+        return;
+      }
+      el("confirm-title").textContent = opts.title;
+      var list = el("confirm-lines");
+      list.innerHTML = "";
+      (opts.lines || []).forEach(function (line) {
+        var item = document.createElement("li");
+        item.textContent = line;
+        list.appendChild(item);
+      });
+      var ok = el("confirm-ok");
+      var cancel = el("confirm-cancel");
+      ok.textContent = opts.confirm || "OK";
+      ok.className = opts.danger ? "danger" : "primary";
+      cancel.textContent = "Cancel";
+      cancel.hidden = !!opts.single;
+      dlg.returnValue = "";
+      dlg.onclose = function () { dlg.onclose = null; resolve(dlg.returnValue === "ok"); };
+      dlg.onclick = function (e) {
+        // Only a click that landed on the dialog itself, outside its box: that is the dimmed
+        // page. A button pressed from the keyboard also sends a click, with no position, and
+        // its target is the button -- which must not be taken for one outside.
+        if (e.target !== dlg) { return; }
+        var box = dlg.getBoundingClientRect();
+        if (e.clientX < box.left || e.clientX > box.right ||
+            e.clientY < box.top || e.clientY > box.bottom) { dlg.close("cancel"); }
+      };
+      dlg.showModal();
+      (opts.danger && !opts.single ? cancel : ok).focus();
+    });
+  }
+
+  function notice(title, lines) {
+    return confirmDialog({ title: title, lines: lines, single: true });
+  }
 
   // A build is X.Y.Z.B; the releases page says vX.Y.Z, so that is what is shown. The
   // build number stays in the logs and the installer's file properties.
@@ -638,44 +714,53 @@
     function removeAccel(id) {
       var o = accelOption(id);
       var size = accelSizes && accelSizes[id] != null ? "up to " + gbOf(accelSizes[id]) : "several gigabytes";
-      if (!window.confirm(
-            "Remove the " + o.label + " environment?\n\n" +
-            "This frees " + size + ". Your downloaded models are not touched. Using " + o.label +
-            " again means installing it again, which takes about ten minutes.")) {
-        return;
-      }
-      setStatus("accel-status", "Removing…");
-      api.remove_accelerator(id).then(function (r) {
-        if (!r.ok) {
-          setStatus("accel-status", r.error, "err");
-          return;
-        }
-        setStatus("accel-status", "Removed. Freed up to " + gbOf(r.freed) + ".", "ok");
-        refreshAccel();
+      confirmDialog({
+        title: "Remove the " + o.label + " environment?",
+        lines: ["Frees " + size + ".",
+                "Your downloaded models are not touched.",
+                "Using " + o.label + " again means installing it again, about ten minutes."],
+        confirm: "Remove", danger: true
+      }).then(function (yes) {
+        if (!yes) { return; }
+        setStatus("accel-status", "Removing…");
+        api.remove_accelerator(id).then(function (r) {
+          if (!r.ok) {
+            setStatus("accel-status", r.error, "err");
+            return;
+          }
+          setStatus("accel-status", "Removed. Freed up to " + gbOf(r.freed) + ".", "ok");
+          refreshAccel();
+        });
       });
     }
 
     refreshAccel().then(function () {
       el("accel-switch").addEventListener("click", function (e) {
         var o = accelOption(accelPicked);
-        var message = o.installed
-          ? "Switch to " + o.label + "?\n\nIt is already installed, so this takes a few seconds. " +
-            "The service restarts."
-          : "Install " + o.label + " and switch to it?\n\nThis downloads about " + o.download_gb +
-            " GB and takes about ten minutes. The current setup is left as it is, so if the " +
-            "install does not finish you are back where you started. Your downloaded models are kept.";
-        if (!window.confirm(message)) {
-          return;
-        }
-        var button = e.target;
-        button.disabled = true;
-        setStatus("accel-status", "Starting…");
-        api.switch_accelerator(accelPicked).then(function (r) {
-          if (!r.ok) {
-            button.disabled = false;
-            setStatus("accel-status", r.error, "err");
-          }
-          // On success this window closes and the main one takes over.
+        var picked = accelPicked;
+        var button = e.currentTarget || e.target;
+        var spec = o.installed
+          ? { title: "Switch to " + o.label + "?",
+              lines: ["It is already installed, so this takes a few seconds.",
+                      "The service restarts."],
+              confirm: "Switch" }
+          : { title: "Install " + o.label + " and switch to it?",
+              lines: ["Downloads about " + o.download_gb + " GB and takes about ten minutes.",
+                      "The current setup is left as it is: if the install does not finish, you are " +
+                        "back where you started.",
+                      "Your downloaded models are kept."],
+              confirm: "Install and switch" };
+        confirmDialog(spec).then(function (yes) {
+          if (!yes) { return; }
+          button.disabled = true;
+          setStatus("accel-status", "Starting…");
+          api.switch_accelerator(picked).then(function (r) {
+            if (!r.ok) {
+              button.disabled = false;
+              setStatus("accel-status", r.error, "err");
+            }
+            // On success this window closes and the main one takes over.
+          });
         });
       });
     }).catch(function () { /* the block stays hidden; the rest of the page does not need it */ });
@@ -683,20 +768,24 @@
     el("repair").addEventListener("click", function (e) {
       // Confirmed, because it throws away several gigabytes that take ten minutes to
       // fetch again, and the button sits one click from things that are harmless.
-      if (!window.confirm(
-            "Remove the Python environment and GPU runtime, then install them again?\n\n" +
-            "This takes about ten minutes. Your downloaded models are kept.")) {
-        return;
-      }
-      var button = e.target;
-      button.disabled = true;
-      setStatus("repair-status", "Starting…");
-      api.repair_environment().then(function (r) {
-        if (!r.ok) {
-          button.disabled = false;
-          setStatus("repair-status", r.error, "err");
-        }
-        // On success this window closes and the main one takes over.
+      var button = e.currentTarget || e.target;
+      confirmDialog({
+        title: "Reinstall the environment?",
+        lines: ["Removes the Python environment and the GPU runtime, then installs them again.",
+                "Takes about ten minutes.",
+                "Your downloaded models are kept."],
+        confirm: "Reinstall", danger: true
+      }).then(function (yes) {
+        if (!yes) { return; }
+        button.disabled = true;
+        setStatus("repair-status", "Starting…");
+        api.repair_environment().then(function (r) {
+          if (!r.ok) {
+            button.disabled = false;
+            setStatus("repair-status", r.error, "err");
+          }
+          // On success this window closes and the main one takes over.
+        });
       });
     });
 
@@ -957,15 +1046,18 @@
     function comfyRemove(id) {
       var d = comfy.devices.filter(function (x) { return x.id === id; })[0];
       if (!d) { return; }
-      if (!window.confirm(
-            "Remove the " + d.backend_label + " build of ComfyUI?\n\n" +
-            "This frees about " + d.download_gb + " GB. The models, custom nodes and outputs are " +
-            "not touched. Using " + d.name + " again means installing this build again.")) {
-        return;
-      }
-      api.comfyui_remove(id).then(function (r) {
-        if (!r.ok) { window.alert(r.error); }
-        loadComfy(true);
+      confirmDialog({
+        title: "Remove the " + d.backend_label + " build of ComfyUI?",
+        lines: ["Frees about " + d.download_gb + " GB.",
+                "The models, custom nodes and outputs are not touched.",
+                "Using " + d.name + " again means installing this build again."],
+        confirm: "Remove", danger: true
+      }).then(function (yes) {
+        if (!yes) { return; }
+        api.comfyui_remove(id).then(function (r) {
+          loadComfy(true);
+          if (!r.ok) { notice("Could not remove it", [r.error]); }
+        });
       });
     }
 
@@ -1414,10 +1506,17 @@
         if (e.key === "Enter") { el("api-key-save").click(); }
       });
       el("api-key-new").addEventListener("click", function () {
-        if (!window.confirm("Make a new key? Other computers using the current one will " +
-                            "stop working until they are given the new one.")) { return; }
-        changeApiKey(function () { return api.regenerate_api_key(); },
-                     "Restarting the service…");
+        confirmDialog({
+          title: "Make a new API key?",
+          lines: ["Other computers using the current key stop working until they are given the " +
+                  "new one.",
+                  "The service restarts."],
+          confirm: "Make new key", danger: true
+        }).then(function (yes) {
+          if (!yes) { return; }
+          changeApiKey(function () { return api.regenerate_api_key(); },
+                       "Restarting the service…");
+        });
       });
     }
 
