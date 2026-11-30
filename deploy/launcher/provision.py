@@ -323,6 +323,11 @@ def run(on_line: Callable[[str], None] | None = None,
 
     try:
         return _run_setup(command, environment, log_path, meter, on_line, on_phase, on_phases)
+    except Cancelled:
+        raise
+    except Exception as exc:
+        accel_mod.forget_failed(network=looks_like_network_failure(str(exc)))
+        raise
     finally:
         if meter:
             meter.close()

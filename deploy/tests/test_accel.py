@@ -3,6 +3,7 @@
 import pytest
 
 from launcher import accel, gpu, preflight, provision
+from launcher.provision import Cancelled
 
 
 def card(backend, name, usable=True, vendor=None):
@@ -245,3 +246,123 @@ def test_preflight_honours_the_override_with_no_probe(store, monkeypatch):
     monkeypatch.setenv("TRUSTA_ACCEL", "cuda")
     check = preflight.check_accelerator()
     assert check.ok and "TRUSTA_ACCEL=cuda" in check.detail
+
+
+# ----------------------------------------------- a choice that cannot work must not stick
+
+
+def test_a_failed_first_install_forgets_the_choice_so_the_next_start_asks(store, monkeypatch):
+    cards(monkeypatch, RTX, ARC)
+    store["accel_choice"] = "xpu"          # nothing installed: "accelerator" was never set
+    accel.forget_failed()
+    assert store["accel_choice"] is None
+    assert accel.current().source == "ask"
+
+
+def test_a_failed_update_keeps_what_is_installed(store, monkeypatch):
+    cards(monkeypatch, RTX, ARC)
+    store.update(accelerator="cuda", accel_choice="cuda")
+    accel.forget_failed()
+    assert store["accel_choice"] == "cuda"
+
+
+def test_a_dropped_connection_keeps_the_choice(store, monkeypatch):
+    cards(monkeypatch, RTX, ARC)
+    store["accel_choice"] = "xpu"
+    accel.forget_failed(network=True)
+    assert store["accel_choice"] == "xpu"
+
+
+def test_a_single_card_machine_has_nothing_to_forget(store, monkeypatch):
+    cards(monkeypatch, ARC)
+    store["accel_choice"] = "xpu"
+    accel.forget_failed()
+    assert store["accel_choice"] == "xpu"
+
+
+def test_a_forced_build_is_never_forgotten(store, monkeypatch):
+    cards(monkeypatch, RTX, ARC)
+    store["accel_choice"] = "xpu"
+    monkeypatch.setenv("TRUSTA_ACCEL", "xpu")
+    accel.forget_failed()
+    assert store["accel_choice"] == "xpu"
+
+
+@pytest.fixture
+def run_stubbed(monkeypatch, tmp_path):
+    """provision.run with everything but its failure handling stubbed out."""
+    monkeypatch.setattr(provision, "disk_free_gb", lambda path: 100.0)
+    monkeypatch.setattr(provision, "check_disk", lambda: None)
+    monkeypatch.setattr(provision, "discard_broken_environment", lambda: False)
+    monkeypatch.setattr(provision.env_file, "ensure", lambda port: [])
+    monkeypatch.setattr(provision.state, "service_port", lambda: 8571)
+    monkeypatch.setattr(provision.config, "log_dir", lambda: tmp_path)
+    monkeypatch.setattr(provision.progress, "reset_plan", lambda: None)
+    monkeypatch.setattr(provision.accel_mod, "settle", lambda choose=None: "xpu")
+    monkeypatch.setattr(provision, "build_command", lambda accel=None: ["setup"])
+    monkeypatch.setattr(provision, "build_env", lambda accel=None: {})
+    forgotten = []
+    monkeypatch.setattr(provision.accel_mod, "forget_failed",
+                        lambda network=False: forgotten.append(network))
+
+    def fail_with(exc):
+        def boom(*args, **kwargs):
+            raise exc
+        monkeypatch.setattr(provision, "_run_setup", boom)
+        return forgotten
+
+    return fail_with
+
+
+def test_a_failed_setup_tells_accel_so(run_stubbed):
+    forgotten = run_stubbed(RuntimeError("the XPU check failed (exit 1)"))
+    with pytest.raises(RuntimeError):
+        provision.run()
+    assert forgotten == [False]
+
+
+def test_a_failed_download_is_reported_as_the_network(run_stubbed):
+    forgotten = run_stubbed(RuntimeError("error sending request for url"))
+    with pytest.raises(RuntimeError):
+        provision.run()
+    assert forgotten == [True]
+
+
+def test_quitting_mid_setup_is_not_a_failure(run_stubbed):
+    forgotten = run_stubbed(Cancelled("stopped"))
+    with pytest.raises(Cancelled):
+        provision.run()
+    assert forgotten == []
+
+
+# ------------------------------------------------------------------------- Linux
+
+
+@pytest.fixture
+def linux(monkeypatch):
+    monkeypatch.setattr(accel.config, "IS_WINDOWS", False)
+    monkeypatch.setattr(accel, "LINUX_OFFERS_BOTH", False)
+
+
+def test_linux_does_not_offer_intel_beside_nvidia_yet(linux):
+    r = accel.resolve([RTX, ARC, CPU])
+    assert (r.accel, r.source) == ("cuda", "only")
+
+
+def test_linux_still_keeps_an_install_that_is_already_intel(linux):
+    r = accel.resolve([RTX, ARC, CPU], stored="xpu")
+    assert (r.accel, r.source) == ("xpu", "chosen")
+
+
+def test_linux_with_only_an_intel_card_is_unaffected(linux):
+    assert accel.resolve([ARC, CPU]).accel == "xpu"
+
+
+def test_linux_hides_the_switch(linux, store, monkeypatch):
+    cards(monkeypatch, RTX, ARC)
+    assert not accel.describe()["can_switch"]
+
+
+def test_linux_asks_again_once_apprun_installs_the_intel_runtime(linux, monkeypatch):
+    monkeypatch.setattr(accel, "LINUX_OFFERS_BOTH", True)
+    assert accel.resolve([RTX, ARC, CPU]).source == "ask"

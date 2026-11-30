@@ -544,7 +544,7 @@ class SettingsApi:
         so before asking.
         """
         accel_id = str(accel_id)
-        offered = {o.accel for o in accel.current().options}
+        offered = {o.accel for o in accel.choosable(list(accel.current().options))}
         if accel_id not in offered:
             return {"ok": False, "error": "That graphics card is not available on this computer."}
         if accel_id == state.get("accelerator"):

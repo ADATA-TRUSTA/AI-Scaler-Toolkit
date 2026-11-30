@@ -25,8 +25,9 @@ from . import config
 
 # CUDA 13 wheels need an R580 driver or newer.
 NVIDIA_MIN_DRIVER = 580
-# torch 2.13.0+xpu bundles the oneAPI 2026.0 runtime, which needs this Intel driver or
-# newer on Windows -- the same floor backend/pyproject.toml records for its xpu extra.
+# The +xpu wheels bundle the oneAPI runtime, which needs this Intel driver or newer on
+# Windows. backend/pyproject.toml records the same floor for its xpu extra, and says it is
+# unchanged between PyTorch 2.13 and 2.14, which is what ComfyUI's XPU build now installs.
 INTEL_MIN_DRIVER = (32, 0, 101, 8801)
 
 _VENDORS = {"10DE": "nvidia", "8086": "intel", "1002": "amd"}

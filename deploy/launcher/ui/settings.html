@@ -351,9 +351,11 @@
            question to answer, and a control that can only say "the same" is noise. -->
       <div id="accel-block" hidden>
         <h2>Graphics card</h2>
-        <div class="hint">The models run on one of these. Switching rebuilds the environment
-          for the other card: about ten minutes and a few gigabytes to download. Your
-          downloaded models are kept. ComfyUI is set up separately, in Components.</div>
+        <div class="hint">The card the Python side is built for -- training, conversion and
+          the PyTorch engines -- and the llama runtime that goes with it. A GGUF model can
+          still be pointed at a particular card in its own settings. Switching rebuilds the
+          environment: about ten minutes and a few gigabytes to download. Your downloaded
+          models are kept. ComfyUI is set up separately, in Components.</div>
         <div class="devices" id="accel-options"></div>
         <div class="control" style="margin-top:12px">
           <button class="primary" id="accel-switch" disabled>Switch</button>

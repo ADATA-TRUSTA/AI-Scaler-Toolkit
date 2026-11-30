@@ -18,11 +18,19 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import applog, gpu, state
+from . import applog, config, gpu, state
 
 log = applog.get("accel")
 
 ACCELS = ("cuda", "xpu")
+
+# Whether a Linux machine with an NVIDIA card is offered the Intel build as well. It is not,
+# for now: AppRun installs the Intel compute runtime (Level Zero, the Vulkan toolchain)
+# before the launcher starts, and skips it whenever nvidia-smi answers, so an Intel choice
+# made afterwards fails the XPU check several gigabytes in -- and, with nowhere to go but
+# the same screen, would fail again on every start. Set this once AppRun installs those
+# packages for an Intel card that is not the only one. TRUSTA_ACCEL=xpu still works.
+LINUX_OFFERS_BOTH = False
 
 # Roughly what a first install downloads, so the choice can say so before it is made.
 # Same figures ComfyUI's card shows for the same builds.
@@ -77,6 +85,19 @@ def options(found: list[gpu.Device] | None = None) -> list[Option]:
     return result
 
 
+def choosable(opts: list[Option]) -> list[Option]:
+    """The options a person can be asked to pick between.
+
+    Not the same as the ones that exist: an old Intel part is only ever a fallback, and
+    on Linux the Intel build is not offered beside an NVIDIA card (LINUX_OFFERS_BOTH).
+    Both still count as available -- a machine that already runs one keeps running it.
+    """
+    real = [o for o in opts if not o.legacy]
+    if not config.IS_WINDOWS and not LINUX_OFFERS_BOTH and any(o.accel == "cuda" for o in real):
+        real = [o for o in real if o.accel == "cuda"]
+    return real
+
+
 @dataclass(frozen=True)
 class Resolution:
     accel: str | None
@@ -108,7 +129,7 @@ def resolve(found: list[gpu.Device] | None = None, stored: str | None = None,
     # A remembered choice whose card is gone falls through to detection rather than
     # being obeyed into an install that cannot work.
 
-    real = [o for o in opts if not o.legacy]
+    real = choosable(opts)
     if len(real) == 1:
         return Resolution(real[0].accel, "only", offered)
     if len(real) > 1:
@@ -163,6 +184,26 @@ def settle(choose: Callable[[list[Option]], str | None] | None = None) -> str | 
     return accel
 
 
+def forget_failed(network: bool = False) -> None:
+    """A setup that was told to build one card has failed: do not hold the user to it.
+
+    Without this a choice that cannot work is a trap. Pick Intel, have the compute check
+    fail on an old driver, and the next start resolves "chosen" and builds Intel again,
+    forever -- with a failure screen that only offers Close, and a Settings page that is
+    not reachable until setup has finished. Forgotten, the next start asks again.
+
+    Not when something is already installed (a failed update keeps what runs), not when
+    the failure was the network (the same choice is right once it is back), and not when
+    there was never a question to get wrong.
+    """
+    if network or forced() or state.get("accelerator") in ACCELS:
+        return
+    if len(choosable(options())) > 1 and state.get("accel_choice"):
+        log.warning("setup failed on %s; forgetting the choice so the next start asks again",
+                    state.get("accel_choice"))
+        state.set("accel_choice", None)
+
+
 def remember(accel: str) -> None:
     if accel in ACCELS and state.get("accel_choice") != accel:
         state.set("accel_choice", accel)
@@ -172,10 +213,11 @@ def describe() -> dict:
     """What the settings page needs to draw the switch."""
     resolution = current()
     installed = state.get("accelerator")
+    shown = choosable(list(resolution.options))
     return {
         "installed": installed if installed in ACCELS else None,
         "choice": resolution.accel,
-        "can_switch": len([o for o in resolution.options if not o.legacy]) > 1,
+        "can_switch": len(shown) > 1,
         "options": [
             {
                 "accel": o.accel,
@@ -184,6 +226,6 @@ def describe() -> dict:
                 "legacy": o.legacy,
                 "download_gb": DOWNLOAD_GB[o.accel],
             }
-            for o in resolution.options
+            for o in shown
         ],
     }
