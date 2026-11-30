@@ -54,3 +54,9 @@ def test_remove_is_a_button_not_a_blue_underlined_link():
 
 def test_a_row_says_its_state_and_offers_its_one_action_in_one_place():
     assert PAGE.count('<div class="device-side">') == 2        # the engine's rows and ComfyUI's
+
+
+def test_both_switch_questions_say_the_service_restarts_and_unloads_the_model():
+    # A model that is loaded does not survive the restart; saying so is what stops it being a
+    # surprise. The remove questions do not restart anything and do not say it.
+    assert PAGE.count("a model that is loaded has to be") == 2

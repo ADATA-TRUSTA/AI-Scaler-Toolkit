@@ -756,12 +756,14 @@
         var spec = o.installed
           ? { title: "Switch to " + o.label + "?",
               lines: ["It is already installed, so this takes a few seconds.",
-                      "The service restarts."],
+                      "The service restarts, so a model that is loaded has to be loaded again."],
               confirm: "Switch" }
           : { title: "Install " + o.label + " and switch to it?",
               lines: ["Downloads about " + o.download_gb + " GB and takes about ten minutes.",
                       "The current setup is left as it is: if the install does not finish, you are " +
                         "back where you started.",
+                      "When it is done the service restarts, so a model that is loaded has to be " +
+                        "loaded again.",
                       "Your downloaded models are kept."],
               confirm: "Install and switch" };
         confirmDialog(spec).then(function (yes) {
