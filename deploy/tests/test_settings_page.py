@@ -40,3 +40,17 @@ def test_a_button_in_the_dialog_is_named_for_what_it_does():
 
 def test_a_refusal_from_the_service_is_a_notice_not_a_browser_alert():
     assert 'notice("Could not remove it", [r.error])' in PAGE
+
+
+def test_remove_is_a_button_not_a_blue_underlined_link():
+    # It frees several gigabytes, so it is drawn as the button it is: small, outlined, quiet
+    # until pointed at, then the colour of what it does. The link style is for going somewhere.
+    assert PAGE.count('class="row-action" data-remove=') == 1
+    assert PAGE.count('class="row-action" data-comfy-remove=') == 1
+    assert 'class="link" data-remove=' not in PAGE
+    assert 'class="link" data-comfy-remove=' not in PAGE
+    assert "button.row-action:hover:not(:disabled)" in PAGE
+
+
+def test_a_row_says_its_state_and_offers_its_one_action_in_one_place():
+    assert PAGE.count('<div class="device-side">') == 2        # the engine's rows and ComfyUI's

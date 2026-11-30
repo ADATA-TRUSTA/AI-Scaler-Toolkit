@@ -273,6 +273,18 @@
   .device-state {
     flex: none; font-size: 12px; color: var(--muted); padding-top: 2px; text-align: right;
   }
+  /* What is said about a row at its right edge, and the one thing that can be done to it:
+     the state above, a small button below. A button, not a link -- it removes several
+     gigabytes -- and quiet until it is pointed at, when it turns the colour of what it does. */
+  .device-side { flex: none; display: flex; flex-direction: column; align-items: flex-end; gap: 7px; }
+  button.row-action {
+    padding: 2px 11px; font-size: 12.5px; font-weight: 500; line-height: 1.6;
+    border-radius: 7px; background: transparent; color: var(--muted); box-shadow: none;
+  }
+  button.row-action:hover:not(:disabled) {
+    color: var(--err); background: color-mix(in srgb, var(--err) 9%, transparent);
+    border-color: color-mix(in srgb, var(--err) 55%, var(--line));
+  }
   .device-state.ready { color: var(--ok); }
   .device-state.running { color: var(--accent); font-weight: 600; }
   .tag {
@@ -369,13 +381,13 @@
            question to answer, and a control that can only say "the same" is noise. -->
       <div id="accel-block" hidden>
         <h2>Graphics card</h2>
-        <div class="hint">The card the Python side is built for -- training, conversion and
-          the PyTorch engines -- and the llama runtime that goes with it. A GGUF model can
-          still be pointed at a particular card in its own settings. Each card keeps its own
-          environment, so going back to one that is already installed takes seconds; one that
-          is not is installed first (about ten minutes and a few gigabytes) and the one in use
-          is left alone, so a failed install costs nothing. Your downloaded models are kept.
-          ComfyUI is set up separately, in Components.</div>
+        <div class="hint">The card the Python side is built for: training, conversion and the
+          PyTorch engines, with the llama runtime that goes with it. ComfyUI is set up
+          separately, in Components.</div>
+        <div class="hint" style="margin-top: 8px">Each card keeps its own environment. Switching
+          to one that is installed takes seconds. One that is not is installed first, about
+          ten minutes and a few gigabytes, and the one in use is left alone, so an install that
+          fails costs nothing. Your downloaded models are kept.</div>
         <div class="devices" id="accel-options"></div>
         <div class="control" style="margin-top:12px">
           <button class="primary" id="accel-switch" disabled>Switch</button>
@@ -666,11 +678,13 @@
               (o.active ? '<span class="tag ok">In use</span>' : "") + "</div>" +
             '<div class="device-meta">' + escapeHtml(o.card + size) + "</div>" +
           "</div>" +
-          (removable
-            ? '<button type="button" class="link" data-remove="' + escapeHtml(o.accel) +
-              '" title="Remove this card\'s environment to free the space">Remove</button>'
-            : "") +
-          '<span class="device-state ' + st[1] + '">' + escapeHtml(st[0]) + "</span>" +
+          '<div class="device-side">' +
+            '<span class="device-state ' + st[1] + '">' + escapeHtml(st[0]) + "</span>" +
+            (removable
+              ? '<button type="button" class="row-action" data-remove="' + escapeHtml(o.accel) +
+                '" title="Remove this card\'s environment to free the space">Remove</button>'
+              : "") +
+          "</div>" +
         "</label>";
       }).join("");
       var picked = shown.filter(function (o) { return o.accel === accelPicked; })[0];
@@ -1010,12 +1024,14 @@
         // Only an installed build that is not the one in use, and not while something is being
         // installed: the one in use is what the skills start ComfyUI from. The models are in the
         // source tree every build shares, so removing a build leaves them.
-        (d.installed && d.id !== comfy.selected && !locked && d.backend &&
-           !(st.phase === "running" && st.device_id === d.id)
-          ? '<button type="button" class="link" data-comfy-remove="' + escapeHtml(d.id) +
-            '" title="Remove this build\'s environment to free the space">Remove</button>'
-          : "") +
-        '<span class="device-state ' + state[1] + '">' + escapeHtml(state[0]) + "</span>" +
+        '<div class="device-side">' +
+          '<span class="device-state ' + state[1] + '">' + escapeHtml(state[0]) + "</span>" +
+          (d.installed && d.id !== comfy.selected && !locked && d.backend &&
+             !(st.phase === "running" && st.device_id === d.id)
+            ? '<button type="button" class="row-action" data-comfy-remove="' + escapeHtml(d.id) +
+              '" title="Remove this build\'s environment to free the space">Remove</button>'
+            : "") +
+        "</div>" +
       "</label>";
     }
 
