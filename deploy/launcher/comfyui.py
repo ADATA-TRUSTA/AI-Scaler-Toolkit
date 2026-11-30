@@ -310,6 +310,15 @@ print("ok", value == value)
 """
 
 
+# How long the compute check may run, per build. The Intel one is long because its first run
+# compiles the kernels for the card: 282 s measured on an Intel iGPU with a cold cache, so the
+# 300 s this used to be for everything failed a working driver when the machine was busy, and
+# told the user to update it. The others have nothing like that to wait for, and a check that
+# is stuck should say so in minutes, not a quarter of an hour.
+VERIFY_TIMEOUT_SECONDS = {"xpu": 900}
+VERIFY_TIMEOUT_DEFAULT_SECONDS = 300
+
+
 def _verify(backend: str, out) -> bool:
     """Compute on the device, not just ask whether it is there.
 
@@ -320,14 +329,24 @@ def _verify(backend: str, out) -> bool:
 
     out.note(f"Checking that {BACKENDS[backend].label} can compute on this machine.")
     env = {**os.environ, "CUDA_DEVICE_ORDER": "PCI_BUS_ID"}
+    limit = VERIFY_TIMEOUT_SECONDS.get(backend, VERIFY_TIMEOUT_DEFAULT_SECONDS)
     try:
         result = subprocess.run([str(env_python(backend)), "-c", _VERIFY, backend],
-                                capture_output=True, timeout=300, env=env,
+                                capture_output=True, timeout=limit, env=env,
                                 creationflags=config.subprocess_flags())
     except subprocess.TimeoutExpired:
-        out.note("The check did not finish in five minutes. The driver and this torch "
-                 "build probably do not match; updating the graphics driver usually "
-                 "fixes it.")
+        minutes = limit // 60
+        if backend == "xpu":
+            out.note(f"The check did not finish in {minutes} minutes. The first run on an Intel "
+                     "card compiles its kernels, which takes several minutes on a cold cache, so "
+                     "a slow or busy machine can run out of time with nothing wrong: try again, "
+                     "and the cache it builds makes the next run quick. If it stops here again, "
+                     "the driver and this torch build probably do not match; updating the "
+                     "graphics driver usually fixes it.")
+        else:
+            out.note(f"The check did not finish in {minutes} minutes. The driver and this torch "
+                     "build probably do not match; updating the graphics driver usually "
+                     "fixes it.")
         return False
     except OSError as exc:
         out.note(f"Could not run the check: {exc}")

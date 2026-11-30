@@ -398,3 +398,86 @@ def test_a_build_forced_by_the_environment_is_not_written_into_the_backend_env(
     with pytest.raises(RuntimeError):
         provision.run()
     assert written == []
+
+
+# ---------------------------------------- ComfyUI's compute check on a cold Intel compile
+
+
+class _Out:
+    def __init__(self):
+        self.notes, self.lines = [], []
+
+    def note(self, text):
+        self.notes.append(text)
+
+    def line(self, text):
+        self.lines.append(text)
+
+
+@pytest.fixture
+def verify(monkeypatch, tmp_path):
+    """comfyui._verify with the subprocess replaced, recording how long it was given."""
+    from launcher import comfyui
+
+    monkeypatch.setattr(comfyui, "env_dir", lambda backend: tmp_path / backend)
+    (tmp_path / "xpu").mkdir()
+    (tmp_path / "cuda").mkdir()
+    seen = {}
+
+    def run_with(outcome):
+        def fake_run(command, **kwargs):
+            seen["timeout"] = kwargs["timeout"]
+            if isinstance(outcome, BaseException):
+                raise outcome
+            return outcome
+        monkeypatch.setattr(comfyui.subprocess, "run", fake_run)
+        return seen
+
+    return comfyui, run_with, tmp_path
+
+
+def test_the_intel_check_is_given_long_enough_for_a_cold_compile(verify):
+    import subprocess
+
+    comfyui, run_with, _ = verify
+    seen = run_with(subprocess.TimeoutExpired("check", 900))
+    out = _Out()
+    assert comfyui._verify("xpu", out) is False
+    assert seen["timeout"] == 900          # 282 s measured; the 300 it was failed a working card
+    text = " ".join(out.notes)
+    assert "compiles its kernels" in text and "try again" in text
+    assert "15 minutes" in text
+
+
+def test_other_builds_are_not_made_to_wait_a_quarter_of_an_hour(verify):
+    import subprocess
+
+    comfyui, run_with, _ = verify
+    seen = run_with(subprocess.TimeoutExpired("check", 300))
+    out = _Out()
+    assert comfyui._verify("cuda", out) is False
+    assert seen["timeout"] == 300
+    assert "compiles its kernels" not in " ".join(out.notes)
+    assert "5 minutes" in " ".join(out.notes)
+
+
+def test_a_timed_out_check_does_not_mark_the_environment_usable(verify):
+    import subprocess
+
+    comfyui, run_with, tmp_path = verify
+    run_with(subprocess.TimeoutExpired("check", 900))
+    comfyui._verify("xpu", _Out())
+    assert not (tmp_path / "xpu" / ".trusta-ready.json").exists()
+
+
+def test_a_check_that_passes_marks_the_environment_usable(verify):
+    comfyui, run_with, tmp_path = verify
+
+    class Done:
+        returncode = 0
+        stdout = b"ok"
+        stderr = b""
+
+    run_with(Done())
+    assert comfyui._verify("xpu", _Out()) is True
+    assert (tmp_path / "xpu" / ".trusta-ready.json").is_file()
