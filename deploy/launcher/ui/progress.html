@@ -137,6 +137,22 @@
   #failure .actions button { margin-top: 18px; }
   button.secondary { background: transparent; color: var(--fg);
                      border: 1px solid color-mix(in srgb, var(--fg) 22%, transparent); }
+  /* The one question setup can ask: which of two graphics cards to build for. Shown in
+     place of the progress view, because nothing is downloading while it waits and a bar
+     that is not moving reads as a hang. Rows rather than a dropdown for the same reason
+     the settings page uses them: what decides the choice is the card's name. */
+  #ask { display: none; }
+  #ask.show { display: block; }
+  #ask p { margin: 6px 0 0; color: var(--muted); font-size: 13.5px; line-height: 1.55; }
+  #ask-options { margin-top: 18px; display: flex; flex-direction: column; gap: 10px; }
+  button.choice { margin: 0; padding: 14px 16px; text-align: left; font-weight: 400;
+                  background: transparent; color: var(--fg);
+                  border: 1px solid color-mix(in srgb, var(--fg) 22%, transparent); }
+  button.choice:hover { border-color: var(--accent); filter: none; }
+  button.choice .choice-name { font-weight: 560; font-size: 14.5px; }
+  button.choice .choice-card { margin-top: 3px; color: var(--muted); font-size: 12.5px; }
+  button.choice .choice-tag { margin-left: 8px; color: var(--accent); font-size: 11.5px;
+                              font-weight: 560; }
 </style>
 
 <main>
@@ -175,6 +191,17 @@
 
     <p class="note" id="note" hidden>You can leave this running. Setup usually takes
       five to ten minutes depending on your connection.</p>
+  </div>
+
+  <div id="ask">
+    <div class="head">
+      <div>
+        <h1>Which graphics card should it use?</h1>
+        <p>This computer has more than one that can run the models. Setup builds for one of
+          them; you can switch to the other later in Settings.</p>
+      </div>
+    </div>
+    <div id="ask-options"></div>
   </div>
 
   <div id="done">
@@ -265,6 +292,42 @@
     logEl.hidden = !logText;
     document.getElementById("open-log").hidden = !canOpenLog;
     document.getElementById("failure").classList.add("show");
+  };
+
+  // Setup stops here until the user picks. The answer goes back through the bridge, and
+  // the progress view returns: whatever the launcher does next reports into it.
+  window.askAccelerator = function (options) {
+    var list = document.getElementById("ask-options");
+    list.innerHTML = "";
+    options.forEach(function (option, index) {
+      var button = document.createElement("button");
+      button.type = "button";
+      button.className = "choice";
+      var name = document.createElement("div");
+      name.className = "choice-name";
+      name.textContent = option.label;
+      if (index === 0) {
+        var tag = document.createElement("span");
+        tag.className = "choice-tag";
+        tag.textContent = "Recommended";
+        name.appendChild(tag);
+      }
+      var card = document.createElement("div");
+      card.className = "choice-card";
+      card.textContent = option.card + " · about " + option.download_gb + " GB to download";
+      button.appendChild(name);
+      button.appendChild(card);
+      button.onclick = function () {
+        document.getElementById("ask").classList.remove("show");
+        document.getElementById("setup").style.display = "";
+        if (window.pywebview && window.pywebview.api && window.pywebview.api.choose_accelerator) {
+          window.pywebview.api.choose_accelerator(option.accel);
+        }
+      };
+      list.appendChild(button);
+    });
+    document.getElementById("setup").style.display = "none";
+    document.getElementById("ask").classList.add("show");
   };
 
   document.getElementById("close-app").onclick = function () { hostCall("close_unsupported"); };

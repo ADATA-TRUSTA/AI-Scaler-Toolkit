@@ -1,0 +1,247 @@
+"""Which PyTorch build is installed is decided in accel.py, from gpu.py's list of cards."""
+
+import pytest
+
+from launcher import accel, gpu, preflight, provision
+
+
+def card(backend, name, usable=True, vendor=None):
+    vendor = vendor or {"cuda": "nvidia", "xpu": "intel"}.get(backend, backend)
+    return gpu.Device(id=f"{backend}:0", backend=backend, vendor=vendor, name=name, index=0,
+                      memory_mb=None, driver="", usable=usable, note="")
+
+
+RTX = card("cuda", "NVIDIA GeForce RTX 5060 Ti")
+ARC = card("xpu", "Intel(R) Arc(TM) B580 Graphics")
+CORE_ULTRA = card("xpu", "Intel(R) Graphics")
+UHD = card("xpu", "Intel(R) UHD Graphics 630")
+AMD = card("", "AMD Radeon RX 7800", usable=False, vendor="amd")
+CPU = gpu.Device(id="cpu", backend="cpu", vendor="cpu", name="CPU", index=0, memory_mb=None,
+                 driver="", usable=True, note="")
+
+
+@pytest.fixture
+def store(monkeypatch):
+    """The launcher state, in memory: these tests must never touch the real state file."""
+    values: dict = {}
+    monkeypatch.setattr(accel.state, "get", lambda key: values.get(key))
+    monkeypatch.setattr(accel.state, "set", lambda key, value: values.__setitem__(key, value))
+    monkeypatch.delenv("TRUSTA_ACCEL", raising=False)
+    return values
+
+
+def cards(monkeypatch, *found):
+    monkeypatch.setattr(gpu, "devices", lambda refresh=False: list(found) + [CPU])
+
+
+# ----------------------------------------------------------------------- resolve
+
+
+def test_one_nvidia_card_needs_no_question():
+    r = accel.resolve([RTX, CPU])
+    assert (r.accel, r.source) == ("cuda", "only")
+
+
+def test_one_intel_card_needs_no_question():
+    r = accel.resolve([ARC, CPU])
+    assert (r.accel, r.source) == ("xpu", "only")
+
+
+def test_two_real_cards_are_a_question():
+    r = accel.resolve([RTX, ARC, CPU])
+    assert (r.accel, r.source) == (None, "ask")
+    assert [o.accel for o in r.options] == ["cuda", "xpu"]
+
+
+def test_a_core_ultra_igpu_counts_as_a_real_card():
+    # The name is just "Intel(R) Graphics", and the XPU build does drive it.
+    assert accel.resolve([RTX, CORE_ULTRA]).source == "ask"
+
+
+def test_old_intel_igpu_beside_a_geforce_is_not_a_second_choice():
+    # Most laptops with a GeForce also carry a UHD part, and offering it is a download
+    # that can only fail at the compute check.
+    r = accel.resolve([RTX, UHD, CPU])
+    assert (r.accel, r.source) == ("cuda", "only")
+
+
+def test_old_intel_igpu_alone_still_installs_as_it_always_did():
+    r = accel.resolve([UHD, CPU])
+    assert (r.accel, r.source) == ("xpu", "legacy")
+
+
+def test_a_remembered_choice_is_obeyed():
+    r = accel.resolve([RTX, ARC], stored="xpu")
+    assert (r.accel, r.source) == ("xpu", "chosen")
+
+
+def test_a_remembered_choice_whose_card_is_gone_is_not():
+    r = accel.resolve([RTX, CPU], stored="xpu")
+    assert (r.accel, r.source) == ("cuda", "only")
+
+
+def test_the_environment_variable_wins_even_over_detection():
+    r = accel.resolve([RTX, CPU], stored="cuda", override="xpu")
+    assert (r.accel, r.source) == ("xpu", "forced")
+
+
+@pytest.mark.parametrize("found", [[CPU], [AMD, CPU], []])
+def test_nothing_that_can_run_torch(found):
+    r = accel.resolve(found)
+    assert (r.accel, r.source) == (None, "none")
+
+
+def test_an_unusable_card_is_not_offered():
+    old_driver = card("cuda", "NVIDIA GeForce GTX 1060", usable=False)
+    assert accel.resolve([old_driver, ARC]).accel == "xpu"
+
+
+# ------------------------------------------------------------------------ settle
+
+
+def test_settle_asks_and_remembers_the_answer(store, monkeypatch):
+    cards(monkeypatch, RTX, ARC)
+    asked = []
+
+    def choose(options):
+        asked.append([o.accel for o in options])
+        return "xpu"
+
+    assert accel.settle(choose) == "xpu"
+    assert asked == [["cuda", "xpu"]]
+    assert store["accel_choice"] == "xpu"
+    # Second time round it is remembered, so it is not asked again.
+    assert accel.settle(choose) == "xpu"
+    assert len(asked) == 1
+
+
+def test_unattended_takes_nvidia_as_it_always_did(store, monkeypatch):
+    cards(monkeypatch, RTX, ARC)
+    assert accel.settle(None) == "cuda"
+    assert store["accel_choice"] == "cuda"
+
+
+@pytest.mark.parametrize("answer", [None, "rocm", ""])
+def test_a_missing_or_nonsense_answer_falls_back_to_the_first_option(store, monkeypatch, answer):
+    cards(monkeypatch, RTX, ARC)
+    assert accel.settle(lambda options: answer) == "cuda"
+
+
+def test_a_single_card_is_settled_without_asking(store, monkeypatch):
+    cards(monkeypatch, ARC)
+
+    def never(_options):
+        raise AssertionError("asked a question with one answer")
+
+    assert accel.settle(never) == "xpu"
+
+
+def test_a_forced_build_is_not_written_down(store, monkeypatch):
+    cards(monkeypatch, RTX, ARC)
+    monkeypatch.setenv("TRUSTA_ACCEL", "xpu")
+    assert accel.settle(None) == "xpu"
+    # A variable set for one run must not become the next run's remembered choice.
+    assert "accel_choice" not in store
+
+
+def test_nothing_to_settle_on_a_machine_with_no_usable_card(store, monkeypatch):
+    cards(monkeypatch, AMD)
+    assert accel.settle(None) is None
+    assert "accel_choice" not in store
+
+
+# --------------------------------------------------- installs that predate the choice
+
+
+def test_an_existing_install_counts_as_having_chosen_what_it_has(store, monkeypatch):
+    cards(monkeypatch, RTX, ARC)
+    store["accelerator"] = "xpu"
+    # Not asked, and not handed the other one either: an update must not change builds.
+    assert accel.settle(lambda options: pytest.fail("asked an installed machine")) == "xpu"
+
+
+def test_the_users_choice_outranks_what_the_last_setup_reported(store):
+    store["accelerator"] = "cuda"
+    store["accel_choice"] = "xpu"
+    assert accel.stored_choice() == "xpu"
+
+
+def test_garbage_in_the_state_file_is_ignored(store):
+    store["accel_choice"] = "rocm"
+    store["accelerator"] = None
+    assert accel.stored_choice() is None
+
+
+# --------------------------------------------------------------------- describe
+
+
+def test_describe_offers_a_switch_only_with_two_real_cards(store, monkeypatch):
+    cards(monkeypatch, RTX, ARC)
+    store["accelerator"] = "cuda"
+    d = accel.describe()
+    assert d["can_switch"] and d["installed"] == "cuda"
+    assert [o["accel"] for o in d["options"]] == ["cuda", "xpu"]
+
+    cards(monkeypatch, RTX, UHD)
+    assert not accel.describe()["can_switch"]
+
+
+# ---------------------------------------------------- what reaches setup_env
+
+
+def test_the_chosen_build_is_named_to_the_windows_script():
+    assert provision.build_command("xpu")[-2:] == ["-Accel", "xpu"]
+    assert "-Accel" not in provision.build_command(None)
+    assert "-Accel" not in provision.build_command("rocm")
+
+
+def test_the_chosen_build_is_named_to_the_environment(monkeypatch):
+    monkeypatch.delenv("TRUSTA_ACCEL", raising=False)
+    assert provision.build_env("cuda")["TRUSTA_ACCEL"] == "cuda"
+    # With nothing decided, nothing is invented: setup_env is left to look for itself.
+    assert "TRUSTA_ACCEL" not in provision.build_env(None)
+
+
+def test_intel_gets_the_vulkan_llama_even_beside_an_nvidia_card(monkeypatch):
+    monkeypatch.delenv("TRUSTA_LLAMA_BACKEND", raising=False)
+    assert provision.build_env("xpu")["TRUSTA_LLAMA_BACKEND"] == "vulkan"
+    assert "TRUSTA_LLAMA_BACKEND" not in provision.build_env("cuda")
+
+
+def test_an_explicit_llama_backend_still_wins(monkeypatch):
+    monkeypatch.setenv("TRUSTA_LLAMA_BACKEND", "cpu")
+    assert provision.build_env("xpu")["TRUSTA_LLAMA_BACKEND"] == "cpu"
+
+
+# --------------------------------------------------------------------- preflight
+
+
+def test_preflight_passes_a_two_card_machine_and_says_it_will_ask(store, monkeypatch):
+    cards(monkeypatch, RTX, ARC)
+    check = preflight.check_accelerator()
+    assert check.ok and "asked" in check.detail
+
+
+def test_preflight_names_the_card_it_found(store, monkeypatch):
+    cards(monkeypatch, RTX)
+    check = preflight.check_accelerator()
+    assert check.ok and "RTX 5060 Ti" in check.detail
+
+
+def test_preflight_refuses_an_amd_only_machine_and_says_why(store, monkeypatch):
+    cards(monkeypatch, AMD)
+    check = preflight.check_accelerator()
+    assert not check.ok and "AMD" in check.detail
+
+
+def test_preflight_refuses_a_machine_with_no_gpu(store, monkeypatch):
+    cards(monkeypatch)
+    check = preflight.check_accelerator()
+    assert not check.ok and "no NVIDIA or Intel GPU" in check.detail
+
+
+def test_preflight_honours_the_override_with_no_probe(store, monkeypatch):
+    cards(monkeypatch)
+    monkeypatch.setenv("TRUSTA_ACCEL", "cuda")
+    check = preflight.check_accelerator()
+    assert check.ok and "TRUSTA_ACCEL=cuda" in check.detail

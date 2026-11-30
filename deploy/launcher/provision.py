@@ -24,6 +24,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import accel as accel_mod
 from . import applog, config, env_file, maintenance, progress, state
 
 log = applog.get("provision")
@@ -214,18 +215,37 @@ def discard_broken_environment() -> bool:
     return True
 
 
-def build_command() -> list[str]:
+def build_command(accel: str | None = None) -> list[str]:
+    """The setup_env invocation, with the build named when it has been decided.
+
+    On Windows the script takes the build as a parameter and has no environment
+    variable for it, so it goes here; build_env sets TRUSTA_ACCEL for the Linux script.
+    """
     script = config.setup_env_script()
     log.info("setup_env script: %s (exists: %s)", script, script.is_file())
     if not script.is_file():
         raise RuntimeError(f"provisioning script not found: {script}")
     if config.IS_WINDOWS:
-        return ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+        command = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(script)]
+        if accel in accel_mod.ACCELS:
+            command += ["-Accel", str(accel)]
+        return command
     return ["bash", str(script)]
 
 
-def build_env() -> dict[str, str]:
+def build_env(accel: str | None = None) -> dict[str, str]:
     env = os.environ.copy()
+    if accel in accel_mod.ACCELS:
+        # Named, so setup_env's own detection never gets a vote: on a machine with both
+        # an NVIDIA and an Intel card it would answer CUDA every time, whatever was chosen.
+        env["TRUSTA_ACCEL"] = str(accel)
+        if accel == "xpu":
+            # The llama build follows the card the user picked, not the one setup_env
+            # would find first: its "auto" is CUDA whenever nvidia-smi answers, which
+            # would pair Intel PyTorch with a llama that cannot see the Intel card. The
+            # Vulkan build sees every card, Intel's included. An explicit setting in the
+            # environment still wins.
+            env.setdefault("TRUSTA_LLAMA_BACKEND", "vulkan")
     # uv would otherwise create .venv inside the payload directory. Keeping it in the
     # per-user data directory means a reinstall does not re-download it and the program
     # directory does not grow by gigabytes after setup.
@@ -254,17 +274,21 @@ def build_env() -> dict[str, str]:
         # the log telling a user with no terminal open to run apt themselves. An explicit
         # setting in the environment still wins, including 0 to forbid it.
         env.setdefault("TRUSTA_APT_INSTALL", "1")
-    # Every default that setup_env exposes is left alone. It picks better than a guess
-    # here would: cuda when nvidia-smi answers, xpu otherwise, and it proves an XPU
-    # install by running a real GEMM plus a training step before declaring success.
+    # The build is named by the caller, which asked accel.settle. Everything else
+    # setup_env exposes is left alone: it proves an XPU install by running a real GEMM
+    # plus a training step before declaring success, and a guess here would not.
     return env
 
 
 def run(on_line: Callable[[str], None] | None = None,
         on_phase: Callable[[str, str], None] | None = None,
         on_progress: Callable[[progress.Progress], None] | None = None,
-        on_phases: Callable[[tuple[Phase, ...]], None] | None = None) -> str:
+        on_phases: Callable[[tuple[Phase, ...]], None] | None = None,
+        choose_accel: Callable[[list[accel_mod.Option]], str | None] | None = None) -> str:
     """Run provisioning to completion. Returns the accelerator setup_env settled on.
+
+    choose_accel is asked only when a machine has a real card of each kind and nothing
+    was chosen before (see accel.settle); left out, an unattended run takes NVIDIA.
 
     Raises RuntimeError with the tail of the output if it fails; the full log is kept
     on disk either way, because "provisioning failed" with no detail is unactionable.
@@ -285,8 +309,9 @@ def run(on_line: Callable[[str], None] | None = None,
     config.log_dir().mkdir(parents=True, exist_ok=True)
     log_path = config.log_dir() / "provision.log"
 
-    command = build_command()
-    environment = build_env()
+    accelerator_choice = accel_mod.settle(choose_accel)
+    command = build_command(accelerator_choice)
+    environment = build_env(accelerator_choice)
     log.info("command    : %s", " ".join(command))
     log.info("cwd        : %s", config.backend_dir())
     log.info("UV_PROJECT_ENVIRONMENT=%s", environment.get("UV_PROJECT_ENVIRONMENT"))

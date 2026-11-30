@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from . import (
+    accel,
     applog,
     autostart,
     brand,
@@ -421,6 +422,10 @@ class WindowApi:
         threading.Thread(target=browser.open_url, args=(uri,), name="open-log",
                          daemon=True).start()
 
+    def choose_accelerator(self, accel_id: str) -> None:
+        """The answer to the question progress.html asks when there are two cards."""
+        self._launcher.answer_accelerator(str(accel_id))
+
     def set_compact(self, compact: bool) -> None:
         """The interface hid or showed its chat panel; match the window to it."""
         self._launcher.set_compact(compact)
@@ -524,6 +529,32 @@ class SettingsApi:
                 if state.service_port() != current:
                     service_manager.set_port(current)
                 service.start()
+            return {"ok": False, "error": str(exc)}
+
+    def accelerator_state(self) -> dict[str, Any]:
+        """The Settings page's compute-device block: what is installed, what could be."""
+        return accel.describe()
+
+    def switch_accelerator(self, accel_id: str) -> dict[str, Any]:
+        """Rebuild the environment for the other card.
+
+        The same operation as a repair with a different build named first, so it keeps
+        everything a repair keeps -- the model cache above all -- and costs what a first
+        install costs: the packages and the llama runtime come down again. The page says
+        so before asking.
+        """
+        accel_id = str(accel_id)
+        offered = {o.accel for o in accel.current().options}
+        if accel_id not in offered:
+            return {"ok": False, "error": "That graphics card is not available on this computer."}
+        if accel_id == state.get("accelerator"):
+            return {"ok": False, "error": "That is already what is installed."}
+        try:
+            accel.remember(accel_id)
+            self._launcher.begin_repair()
+            return {"ok": True}
+        except Exception as exc:
+            log.exception("could not start the switch")
             return {"ok": False, "error": str(exc)}
 
     def repair_environment(self) -> dict[str, Any]:
@@ -945,6 +976,10 @@ class Launcher:
         self.settings_window: Any = None
         self.tray: Any = None
         self._quitting = threading.Event()
+        # The question setup asks when a machine has two cards: set by answer_accelerator
+        # from the page, waited on by _choose_accelerator on the setup thread.
+        self._accel_asked = threading.Event()
+        self._accel_answer: str | None = None
         # Set when preflight found something this machine cannot be talked out
         # of -- no supported GPU, most of all. Closing the window then means
         # exiting rather than hiding to the tray: there is nothing left for a
@@ -1284,6 +1319,11 @@ class Launcher:
             # the default port while the service ran there, with LAN access and the API
             # key gone too. Written back once the environment is rebuilt.
             kept = {key: state.get(key) for key in REPAIR_KEEPS}
+            # The build too, and for a reason of its own: provisioning reads it, so it
+            # has to be back in place before that runs rather than restored after, as
+            # the rest are. Lost here, a machine with two cards would be asked again --
+            # or, unattended, quietly handed the other one.
+            kept_accel = accel.stored_choice()
 
             result = maintenance.provisioning_output()
             log.info("repair: %s", result.summary())
@@ -1293,10 +1333,13 @@ class Launcher:
                     ". Something is still using it -- close the application and try again."
                 )
 
+            if kept_accel:
+                accel.remember(kept_accel)
             provision.run(
                 on_phase=lambda key, _label: self._js(f"window.setPhase({_js_string(key)})"),
                 on_progress=self._report_progress,
                 on_phases=self._publish_phases,
+                choose_accel=self._choose_accelerator,
             )
             _restore_user_settings(kept)
             self.service.start(on_wait=lambda seconds: self._set_step(
@@ -1480,6 +1523,30 @@ class Launcher:
             self._present_failure("AI Scaler Toolkit could not start", first,
                                   rest.strip())
 
+    def _choose_accelerator(self, options: list[accel.Option]) -> str | None:
+        """Ask which card to build for, and wait for the page to say.
+
+        Only reached when two builds each have a real card and nothing was chosen before
+        -- see accel.settle. Waits in short turns so quitting is never stuck behind it;
+        None means nobody answered, and settle falls back to the first option.
+        """
+        self._accel_answer = None
+        self._accel_asked.clear()
+        self._set_step("Choosing a graphics card", None, "waiting for your choice", 0)
+        items = [{"accel": o.accel, "label": o.label, "card": o.card,
+                  "download_gb": accel.DOWNLOAD_GB[o.accel]} for o in options]
+        log.info("asking which of %s to set up", ", ".join(i["accel"] for i in items))
+        self._js(f"window.askAccelerator({_js_json(items)})")
+        while not self._accel_asked.wait(0.5):
+            if self._quitting.is_set():
+                return None
+        return self._accel_answer
+
+    def answer_accelerator(self, accel_id: str) -> None:
+        log.info("accelerator chosen: %s", accel_id)
+        self._accel_answer = accel_id
+        self._accel_asked.set()
+
     def _choose_port(self, requested: int, suggested: int) -> int:
         """Ask rather than move quietly.
 
@@ -1571,6 +1638,7 @@ class Launcher:
                     on_phase=lambda key, _label: self._js(f"window.setPhase({_js_string(key)})"),
                     on_progress=self._report_progress,
                     on_phases=self._publish_phases,
+                    choose_accel=self._choose_accelerator,
                 )
 
             if self._quitting.is_set():
@@ -1690,6 +1758,7 @@ class Launcher:
             on_phase=lambda key, _label: self._js(f"window.setPhase({_js_string(key)})"),
             on_progress=self._report_progress,
             on_phases=self._publish_phases,
+            choose_accel=self._choose_accelerator,
         )
 
     # ------------------------------------------------------------------ tray
@@ -1979,11 +2048,16 @@ def diagnose() -> int:
 
     print("\n-- provisioning " + "-" * 52)
     try:
-        command = provision.build_command()
+        # What setup would be told, not just what it would run: "which card?" is the
+        # first thing anyone asks about a machine with two.
+        resolution = accel.current()
+        print(f"  accelerator        {resolution.accel or 'to be asked'} ({resolution.source}; "
+              f"offered: {', '.join(o.accel for o in resolution.options) or 'none'})")
+        command = provision.build_command(resolution.accel)
         print(f"  command            {' '.join(command)}")
         print(f"  cwd                {config.backend_dir()}")
-        environment = provision.build_env()
-        for key in ("UV_PROJECT_ENVIRONMENT", "HF_HOME"):
+        environment = provision.build_env(resolution.accel)
+        for key in ("UV_PROJECT_ENVIRONMENT", "HF_HOME", "TRUSTA_ACCEL", "TRUSTA_LLAMA_BACKEND"):
             print(f"  {key:<18} {environment.get(key)}")
         root = config.components_root()
         print(f"  components root    {root}")

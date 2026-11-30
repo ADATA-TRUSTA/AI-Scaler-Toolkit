@@ -347,6 +347,20 @@
       <h2>Environment</h2>
       <ul class="facts" id="environment"></ul>
 
+      <!-- Only drawn when there is something to choose: a machine with one card has no
+           question to answer, and a control that can only say "the same" is noise. -->
+      <div id="accel-block" hidden>
+        <h2>Graphics card</h2>
+        <div class="hint">The models run on one of these. Switching rebuilds the environment
+          for the other card: about ten minutes and a few gigabytes to download. Your
+          downloaded models are kept. ComfyUI is set up separately, in Components.</div>
+        <div class="devices" id="accel-options"></div>
+        <div class="control" style="margin-top:12px">
+          <button class="primary" id="accel-switch" disabled>Switch</button>
+          <div class="status" id="accel-status"></div>
+        </div>
+      </div>
+
       <div class="row">
         <div>
           <div class="label">Reinstall the environment</div>
@@ -538,6 +552,60 @@
         }
       });
     });
+
+    // ----------------------------------------------------------- graphics card
+    var accelPicked = "";
+    function paintAccel(s) {
+      el("accel-block").hidden = !s.can_switch;
+      if (!s.can_switch) { return; }
+      var shown = s.options.filter(function (o) { return !o.legacy; });
+      el("accel-options").innerHTML = shown.map(function (o) {
+        var inUse = o.accel === s.installed;
+        return '<label class="device' + (o.accel === accelPicked ? " selected" : "") + '">' +
+          '<input type="radio" name="accel" value="' + escapeHtml(o.accel) + '"' +
+            (o.accel === accelPicked ? " checked" : "") + ">" +
+          '<div class="device-main">' +
+            '<div class="device-name">' + escapeHtml(o.label) +
+              (inUse ? '<span class="tag ok">In use</span>' : "") + "</div>" +
+            '<div class="device-meta">' + escapeHtml(o.card) + "</div>" +
+          "</div>" +
+          '<span class="device-state ' + (inUse ? "ready" : "") + '">' +
+            (inUse ? "Installed" : "~" + o.download_gb + " GB download") + "</span>" +
+        "</label>";
+      }).join("");
+      el("accel-switch").disabled = !accelPicked || accelPicked === s.installed;
+      Array.prototype.forEach.call(el("accel-options").querySelectorAll("input"), function (input) {
+        input.addEventListener("change", function () {
+          accelPicked = input.value;
+          paintAccel(s);
+        });
+      });
+    }
+
+    api.accelerator_state().then(function (s) {
+      accelPicked = s.installed || s.choice || "";
+      paintAccel(s);
+      el("accel-switch").addEventListener("click", function (e) {
+        // Confirmed for the same reason the reinstall is: several gigabytes, ten minutes.
+        var name = (s.options.filter(function (o) { return o.accel === accelPicked; })[0] || {}).label;
+        if (!window.confirm(
+              "Switch to " + name + "?\n\n" +
+              "The Python environment and GPU runtime are removed and installed again for " +
+              "that card. This takes about ten minutes. Your downloaded models are kept.")) {
+          return;
+        }
+        var button = e.target;
+        button.disabled = true;
+        setStatus("accel-status", "Starting…");
+        api.switch_accelerator(accelPicked).then(function (r) {
+          if (!r.ok) {
+            button.disabled = false;
+            setStatus("accel-status", r.error, "err");
+          }
+          // On success this window closes and the main one takes over.
+        });
+      });
+    }).catch(function () { /* the block stays hidden; the rest of the page does not need it */ });
 
     el("repair").addEventListener("click", function (e) {
       // Confirmed, because it throws away several gigabytes that take ten minutes to

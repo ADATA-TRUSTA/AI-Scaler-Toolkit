@@ -31,6 +31,11 @@ DEFAULTS: dict[str, Any] = {
     "autostart": True,
     # Which accelerator setup_env settled on, for display only.
     "accelerator": None,
+    # Which PyTorch build the user wants, "cuda" or "xpu" -- intent, as opposed to the
+    # line above, which is what the last setup reported. Handed to setup_env on every
+    # run so its own detection never overrides it; see accel.py. Null until something
+    # settles it, and a legacy install is read as its installed accelerator.
+    "accel_choice": None,
     "last_update_check": None,
     # True from the moment setup starts until it finishes. Finding it still set on a
     # later start means the previous attempt was interrupted -- a quit, a reboot, a
