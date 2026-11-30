@@ -614,6 +614,41 @@ def status() -> dict:
     }
 
 
+class Refused(RuntimeError):
+    """Something removing an environment will not do; the message is for the user."""
+
+
+def selected_backend() -> str:
+    """The build ComfyUI is set to use, from the device id the skills read ("cuda:0" -> cuda)."""
+    return selected_device_id().split(":", 1)[0]
+
+
+def remove_env(backend: str) -> int:
+    """Remove one build's environment, to get its space back. Returns the most that freed.
+
+    Only the environment. The models, custom nodes and outputs are in the source tree that
+    every environment shares, and stay. Not the build ComfyUI is set to use, and not one it is
+    running on right now: the skills start it, and one that loses its interpreter under it
+    fails in a way that points nowhere.
+    """
+    from . import maintenance
+
+    if backend not in BACKENDS:
+        raise Refused("That is not one of the builds ComfyUI uses.")
+    target = env_dir(backend)
+    if not target.is_dir():
+        raise Refused("That environment is not installed.")
+    if selected_backend() == backend:
+        raise Refused("That is the card ComfyUI is set to use. Pick another card first.")
+    running = status()
+    if running["phase"] == "running" and running["device_id"].split(":", 1)[0] == backend:
+        raise Refused("ComfyUI is running on it. Stop ComfyUI first.")
+    freed = maintenance.size_bytes(target)
+    maintenance.remove_tree(target)
+    log.info("removed the %s environment at %s, freeing up to %d bytes", backend, target, freed)
+    return freed
+
+
 def busy() -> bool:
     """True while a prompt is running or queued."""
     queue = _get("/queue")

@@ -49,6 +49,19 @@ scripts, which look for `.venv` in the project root, do not work in an installed
 -- they fail loudly with "environment not found", which is the right way for that to
 go wrong. Use the tray, or `dev_reset.py --gui`.
 
+**On Windows a machine can hold one environment per card.** The cuda and xpu builds of
+torch cannot share one, and rebuilding to switch back and forth cost ten minutes each way, so
+Settings > Graphics card keeps both: the first built is `service\.venv`, as it always was, and
+a second is `service\.venv-<card>`. Which card a directory is for is read from the directory
+(`.trusta-env.json`, else its torch's build), never from its name, because an environment
+cannot be renamed. The llama runtime of the card not in use is kept beside the one in use
+(`llama-bin.cuda` / `llama-bin.vulkan`) and swapped by rename; a llama runtime holds no absolute
+paths, so it can move, and the backend still finds it at `llama-bin`. Strata is not kept: it has
+a virtual environment of its own and is installed again from the payload. `environments.py` has
+the switching, adding and removing; a build for a second card that does not finish is undone, so
+the card in use is never left without an environment. `maintenance.provisioning_output`
+removes the environment in use for a repair and every environment for a reset.
+
 **That environment holds paths longer than Windows allows.** torch ships licence texts
 at `...\torch-*.dist-info\licenses\third_party\...`: 254 characters plus the length of
 the account's name, under the default install location. That was measured at 258 for

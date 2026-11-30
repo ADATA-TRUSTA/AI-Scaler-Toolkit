@@ -68,7 +68,13 @@ def installed_packages() -> int:
     for, and a single bad poll should not end the measurement.
     """
     try:
-        site = config.venv_dir() / ("Lib/site-packages" if config.IS_WINDOWS else "lib")
+        # The environment being built, which is the one chosen: while a second card is added the
+        # one in use is a different directory and already complete.
+        from . import state
+
+        building = state.get("accel_choice")
+        venv = config.venv_dir(building if building in config.ACCELERATORS else None)
+        site = venv / ("Lib/site-packages" if config.IS_WINDOWS else "lib")
         if not site.is_dir():
             return 0
         if config.IS_WINDOWS:

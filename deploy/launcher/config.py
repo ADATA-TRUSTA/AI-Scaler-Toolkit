@@ -6,6 +6,7 @@ the installer per-user too -- the same bargain Ollama makes.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from functools import lru_cache
@@ -389,15 +390,97 @@ def log_dir() -> Path:
     return data_dir() / "logs"
 
 
-def venv_dir() -> Path:
-    """Where the backend's virtual environment goes.
+ACCELERATORS = ("cuda", "xpu")
 
-    See components_root for which directory that is and why.
+# Written inside an environment when setup finished for it: which card it is for, which lock
+# file it was set up from, which llama runtime went with it. An environment that has none is
+# either from before this existed or was never finished.
+ENV_MARKER = ".trusta-env.json"
 
-    uv would otherwise create .venv inside the backend project, so provision.py passes
-    this through UV_PROJECT_ENVIRONMENT.
+
+def service_root() -> Path:
+    """The directory the Python environments live in. See components_root for which."""
+    return components_root() / "service"
+
+
+def _torch_accelerator(venv: Path) -> str | None:
+    """Which card an environment's torch is built for, from its metadata, or None.
+
+    For an environment made before there was a marker. The wheel's local version says it:
+    torch-2.13.0+cu130.dist-info is the CUDA build, +xpu the Intel one.
     """
-    return components_root() / "service" / ".venv"
+    for site in (venv / "Lib" / "site-packages", *venv.glob("lib/python*/site-packages")):
+        try:
+            for info in site.glob("torch-*.dist-info"):
+                if "+cu" in info.name:
+                    return "cuda"
+                if "+xpu" in info.name:
+                    return "xpu"
+        except OSError:
+            continue
+    return None
+
+
+def venv_accelerator(venv: Path) -> str | None:
+    """The card an environment is for: its marker's word, else its torch's build."""
+    try:
+        recorded = json.loads((venv / ENV_MARKER).read_text(encoding="utf-8")).get("accelerator")
+        if recorded in ACCELERATORS:
+            return recorded
+    except (OSError, ValueError, AttributeError):
+        pass
+    return _torch_accelerator(venv)
+
+
+def venv_candidates() -> list[Path]:
+    """Every directory that could hold an environment, whether or not one is there."""
+    root = service_root()
+    return [root / ".venv", *(root / f".venv-{accel}" for accel in ACCELERATORS)]
+
+
+def active_accelerator() -> str | None:
+    """The card the service runs on: what the last setup or switch settled on, else what was
+    chosen. Read from state, which imports this module, hence the late import."""
+    from . import state
+
+    for key in ("accelerator", "accel_choice"):
+        value = state.get(key)
+        if value in ACCELERATORS:
+            return value
+    return None
+
+
+def venv_dir(accel: str | None = None) -> Path:
+    """Where the backend's virtual environment goes: the one for `accel`, by default the one
+    the service runs on.
+
+    See components_root for which directory that is and why. uv would otherwise create .venv
+    inside the backend project, so provision.py passes this through UV_PROJECT_ENVIRONMENT.
+
+    On Windows a machine can hold one environment per card, because the cuda and xpu builds of
+    torch cannot share one and rebuilding to switch back and forth costs ten minutes each way.
+    The first one built is .venv, as it always was; a second is .venv-<card>. An environment
+    cannot be renamed -- its scripts and pyvenv.cfg carry absolute paths -- so which card a
+    directory is for is read from the directory, not from its name. Elsewhere there is one,
+    .venv, as before: on Linux an NVIDIA machine is not offered the Intel build at all.
+    """
+    root = service_root()
+    legacy = root / ".venv"
+    if not IS_WINDOWS:
+        return legacy
+    accel = accel if accel in ACCELERATORS else active_accelerator()
+    if accel is None:
+        return legacy
+    for candidate in venv_candidates():
+        if candidate.is_dir() and venv_accelerator(candidate) == accel:
+            return candidate
+    if not legacy.exists():
+        return legacy
+    # A .venv that says nothing about itself is a setup that stopped before torch went in.
+    # Building on carries on from it, as it always did.
+    if venv_accelerator(legacy) is None:
+        return legacy
+    return root / f".venv-{accel}"
 
 
 def wheel_cuda_home() -> Path | None:

@@ -31,7 +31,7 @@ def purge(*, keep_model_cache: bool, dry_run: bool) -> None:
     that shows up is a CI run that skips the work it exists to test and passes.
     """
     print("Removing provisioning output:")
-    result = maintenance.provisioning_output(dry_run=dry_run)
+    result = maintenance.provisioning_output(dry_run=dry_run, everything=True)
     for label in result.removed:
         print(f"  - {label}")
     for label in result.absent:

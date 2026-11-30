@@ -293,7 +293,7 @@ def run_stubbed(monkeypatch, tmp_path):
     """provision.run with everything but its failure handling stubbed out."""
     monkeypatch.setattr(provision, "disk_free_gb", lambda path: 100.0)
     monkeypatch.setattr(provision, "check_disk", lambda: None)
-    monkeypatch.setattr(provision, "discard_broken_environment", lambda: False)
+    monkeypatch.setattr(provision, "discard_broken_environment", lambda venv=None: False)
     monkeypatch.setattr(provision.env_file, "ensure", lambda port: [])
     monkeypatch.setattr(provision.state, "service_port", lambda: 8571)
     monkeypatch.setattr(provision.config, "log_dir", lambda: tmp_path)

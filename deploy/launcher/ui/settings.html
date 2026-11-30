@@ -353,9 +353,11 @@
         <h2>Graphics card</h2>
         <div class="hint">The card the Python side is built for -- training, conversion and
           the PyTorch engines -- and the llama runtime that goes with it. A GGUF model can
-          still be pointed at a particular card in its own settings. Switching rebuilds the
-          environment: about ten minutes and a few gigabytes to download. Your downloaded
-          models are kept. ComfyUI is set up separately, in Components.</div>
+          still be pointed at a particular card in its own settings. Each card keeps its own
+          environment, so going back to one that is already installed takes seconds; one that
+          is not is installed first (about ten minutes and a few gigabytes) and the one in use
+          is left alone, so a failed install costs nothing. Your downloaded models are kept.
+          ComfyUI is set up separately, in Components.</div>
         <div class="devices" id="accel-options"></div>
         <div class="control" style="margin-top:12px">
           <button class="primary" id="accel-switch" disabled>Switch</button>
@@ -557,43 +559,112 @@
 
     // ----------------------------------------------------------- graphics card
     var accelPicked = "";
+    var accelState = null;     // what accelerator_state last said
+    var accelSizes = null;     // bytes per installed environment, once they have been counted
+
+    function gbOf(bytes) { return (Math.round(bytes / 1073741824 * 10) / 10) + " GB"; }
+
+    function accelStateText(o) {
+      if (o.active) { return ["Installed", "ready"]; }
+      if (o.installed) { return ["Installed · switch in seconds", "ready"]; }
+      return ["~" + o.download_gb + " GB download", ""];
+    }
+
     function paintAccel(s) {
+      accelState = s;
       el("accel-block").hidden = !s.can_switch;
       if (!s.can_switch) { return; }
       var shown = s.options.filter(function (o) { return !o.legacy; });
       el("accel-options").innerHTML = shown.map(function (o) {
-        var inUse = o.accel === s.installed;
+        var st = accelStateText(o);
+        var size = (o.installed && accelSizes && accelSizes[o.accel] != null)
+          ? " · " + gbOf(accelSizes[o.accel]) : (o.installed ? " · counting…" : "");
+        // Only what is built and not in use can be removed: the one in use is what the
+        // service is running on, and the page offers no way to take that away.
+        var removable = o.installed && !o.active;
         return '<label class="device' + (o.accel === accelPicked ? " selected" : "") + '">' +
           '<input type="radio" name="accel" value="' + escapeHtml(o.accel) + '"' +
             (o.accel === accelPicked ? " checked" : "") + ">" +
           '<div class="device-main">' +
             '<div class="device-name">' + escapeHtml(o.label) +
-              (inUse ? '<span class="tag ok">In use</span>' : "") + "</div>" +
-            '<div class="device-meta">' + escapeHtml(o.card) + "</div>" +
+              (o.active ? '<span class="tag ok">In use</span>' : "") + "</div>" +
+            '<div class="device-meta">' + escapeHtml(o.card + size) + "</div>" +
           "</div>" +
-          '<span class="device-state ' + (inUse ? "ready" : "") + '">' +
-            (inUse ? "Installed" : "~" + o.download_gb + " GB download") + "</span>" +
+          (removable
+            ? '<button type="button" class="link" data-remove="' + escapeHtml(o.accel) +
+              '" title="Remove this card\'s environment to free the space">Remove</button>'
+            : "") +
+          '<span class="device-state ' + st[1] + '">' + escapeHtml(st[0]) + "</span>" +
         "</label>";
       }).join("");
-      el("accel-switch").disabled = !accelPicked || accelPicked === s.installed;
+      var picked = shown.filter(function (o) { return o.accel === accelPicked; })[0];
+      el("accel-switch").disabled = !picked || picked.active;
+      el("accel-switch").textContent = picked && !picked.installed ? "Install and switch" : "Switch";
       Array.prototype.forEach.call(el("accel-options").querySelectorAll("input"), function (input) {
         input.addEventListener("change", function () {
           accelPicked = input.value;
           paintAccel(s);
         });
       });
+      Array.prototype.forEach.call(el("accel-options").querySelectorAll("button[data-remove]"),
+        function (button) {
+          button.addEventListener("click", function (e) {
+            // A button inside the label would otherwise also pick the row.
+            e.preventDefault();
+            e.stopPropagation();
+            removeAccel(button.getAttribute("data-remove"));
+          });
+        });
     }
 
-    api.accelerator_state().then(function (s) {
-      accelPicked = s.installed || s.choice || "";
-      paintAccel(s);
+    function accelOption(id) {
+      return (accelState ? accelState.options : []).filter(function (o) { return o.accel === id; })[0] || {};
+    }
+
+    function refreshAccel() {
+      accelSizes = null;
+      return api.accelerator_state().then(function (s) {
+        if (accelPicked === "" || !s.options.some(function (o) { return o.accel === accelPicked; })) {
+          accelPicked = s.installed || s.choice || "";
+        }
+        paintAccel(s);
+        api.accelerator_sizes().then(function (sizes) {
+          accelSizes = sizes || {};
+          if (accelState) { paintAccel(accelState); }
+        }).catch(function () { /* the sizes are a courtesy */ });
+      });
+    }
+
+    function removeAccel(id) {
+      var o = accelOption(id);
+      var size = accelSizes && accelSizes[id] != null ? "up to " + gbOf(accelSizes[id]) : "several gigabytes";
+      if (!window.confirm(
+            "Remove the " + o.label + " environment?\n\n" +
+            "This frees " + size + ". Your downloaded models are not touched. Using " + o.label +
+            " again means installing it again, which takes about ten minutes.")) {
+        return;
+      }
+      setStatus("accel-status", "Removing…");
+      api.remove_accelerator(id).then(function (r) {
+        if (!r.ok) {
+          setStatus("accel-status", r.error, "err");
+          return;
+        }
+        setStatus("accel-status", "Removed. Freed up to " + gbOf(r.freed) + ".", "ok");
+        refreshAccel();
+      });
+    }
+
+    refreshAccel().then(function () {
       el("accel-switch").addEventListener("click", function (e) {
-        // Confirmed for the same reason the reinstall is: several gigabytes, ten minutes.
-        var name = (s.options.filter(function (o) { return o.accel === accelPicked; })[0] || {}).label;
-        if (!window.confirm(
-              "Switch to " + name + "?\n\n" +
-              "The Python environment and GPU runtime are removed and installed again for " +
-              "that card. This takes about ten minutes. Your downloaded models are kept.")) {
+        var o = accelOption(accelPicked);
+        var message = o.installed
+          ? "Switch to " + o.label + "?\n\nIt is already installed, so this takes a few seconds. " +
+            "The service restarts."
+          : "Install " + o.label + " and switch to it?\n\nThis downloads about " + o.download_gb +
+            " GB and takes about ten minutes. The current setup is left as it is, so if the " +
+            "install does not finish you are back where you started. Your downloaded models are kept.";
+        if (!window.confirm(message)) {
           return;
         }
         var button = e.target;
@@ -847,6 +918,14 @@
           '<div class="device-meta">' + escapeHtml(deviceMeta(d)) + "</div>" +
           (d.note ? '<div class="device-note">' + escapeHtml(d.note) + "</div>" : "") +
         "</div>" +
+        // Only an installed build that is not the one in use, and not while something is being
+        // installed: the one in use is what the skills start ComfyUI from. The models are in the
+        // source tree every build shares, so removing a build leaves them.
+        (d.installed && d.id !== comfy.selected && !locked && d.backend &&
+           !(st.phase === "running" && st.device_id === d.id)
+          ? '<button type="button" class="link" data-comfy-remove="' + escapeHtml(d.id) +
+            '" title="Remove this build\'s environment to free the space">Remove</button>'
+          : "") +
         '<span class="device-state ' + state[1] + '">' + escapeHtml(state[0]) + "</span>" +
       "</label>";
     }
@@ -873,6 +952,21 @@
       return '<div class="comfy-status">Not running. The image and video skills start ' +
         "it on " + escapeHtml(comfy.selected ? nameOf(comfy.selected) : "the selected card") +
         " when they need it.</div>";
+    }
+
+    function comfyRemove(id) {
+      var d = comfy.devices.filter(function (x) { return x.id === id; })[0];
+      if (!d) { return; }
+      if (!window.confirm(
+            "Remove the " + d.backend_label + " build of ComfyUI?\n\n" +
+            "This frees about " + d.download_gb + " GB. The models, custom nodes and outputs are " +
+            "not touched. Using " + d.name + " again means installing this build again.")) {
+        return;
+      }
+      api.comfyui_remove(id).then(function (r) {
+        if (!r.ok) { window.alert(r.error); }
+        loadComfy(true);
+      });
     }
 
     function paintComfy() {
@@ -927,6 +1021,14 @@
       Array.prototype.forEach.call(body.querySelectorAll('input[name="comfy-device"]'),
         function (r) {
           r.addEventListener("change", function () { comfySelected = r.value; paintComfy(); });
+        });
+      Array.prototype.forEach.call(body.querySelectorAll("button[data-comfy-remove]"),
+        function (button) {
+          button.addEventListener("click", function (e) {
+            e.preventDefault();      // inside the row's label, which would pick the card
+            e.stopPropagation();
+            comfyRemove(button.getAttribute("data-comfy-remove"));
+          });
         });
       var select = el("comfy-select");
       if (select) { select.addEventListener("click", comfySelect); }

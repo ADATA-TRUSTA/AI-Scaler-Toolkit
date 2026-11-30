@@ -35,6 +35,7 @@ from . import (
     config,
     connectivity,
     env_file,
+    environments,
     firewall,
     hardening,
     maintenance,
@@ -533,29 +534,55 @@ class SettingsApi:
 
     def accelerator_state(self) -> dict[str, Any]:
         """The Settings page's compute-device block: what is installed, what could be."""
-        return accel.describe()
+        described = accel.describe()
+        built = environments.installed_accels()
+        active = config.active_accelerator()
+        for option in described["options"]:
+            option["installed"] = option["accel"] in built
+            option["active"] = option["accel"] == active
+        described["installed"] = active if active in built else described["installed"]
+        return described
+
+    def accelerator_sizes(self) -> dict[str, int]:
+        """How much each built environment holds, at most. Walking one takes seconds, so the
+        page asks for this after it has drawn, and says "counting" until it arrives."""
+        sizes: dict[str, int] = {}
+        for built in environments.installed_accels():
+            path = environments.env_path(built)
+            if path is not None:
+                sizes[built] = environments.size_bytes(path)
+        return sizes
 
     def switch_accelerator(self, accel_id: str) -> dict[str, Any]:
-        """Rebuild the environment for the other card.
+        """Move the service to another card: at once if it is built, else build it first.
 
-        The same operation as a repair with a different build named first, so it keeps
-        everything a repair keeps -- the model cache above all -- and costs what a first
-        install costs: the packages and the llama runtime come down again. The page says
-        so before asking.
+        Nothing the other card has is removed, so going back is as quick as going there was
+        slow. See Launcher._switch for what happens when a build does not finish.
         """
         accel_id = str(accel_id)
         offered = {o.accel for o in accel.choosable(list(accel.current().options))}
         if accel_id not in offered:
             return {"ok": False, "error": "That graphics card is not available on this computer."}
-        if accel_id == state.get("accelerator"):
-            return {"ok": False, "error": "That is already what is installed."}
+        if accel_id == config.active_accelerator():
+            return {"ok": False, "error": "That is already the card in use."}
         try:
-            accel.remember(accel_id)
-            self._launcher.begin_repair()
+            self._launcher.begin_switch(accel_id)
             return {"ok": True}
         except Exception as exc:
             log.exception("could not start the switch")
             return {"ok": False, "error": str(exc)}
+
+    def remove_accelerator(self, accel_id: str) -> dict[str, Any]:
+        """Remove the environment of a card that is not in use, to get the space back."""
+        try:
+            freed = environments.remove(str(accel_id))
+            return {"ok": True, "freed": freed}
+        except environments.EnvironmentProblem as exc:
+            return {"ok": False, "error": str(exc)}
+        except OSError as exc:
+            log.exception("could not remove the %s environment", accel_id)
+            return {"ok": False, "error": f"Could not remove it: {exc}. Close anything using it "
+                                          "and try again."}
 
     def repair_environment(self) -> dict[str, Any]:
         """Throw the installed environment away and build it again.
@@ -956,6 +983,20 @@ class SettingsApi:
         return {"ok": ok, "installing": message == "installing",
                 "error": "" if ok else message, "kind": kind}
 
+    def comfyui_remove(self, device_id: str) -> dict[str, Any]:
+        """Remove the environment behind a ComfyUI card that is not in use."""
+        device = comfyui.find_device(str(device_id))
+        if device is None or not device.backend:
+            return {"ok": False, "error": "That device is no longer on this computer."}
+        try:
+            return {"ok": True, "freed": comfyui.remove_env(device.backend)}
+        except comfyui.Refused as exc:
+            return {"ok": False, "error": str(exc)}
+        except OSError as exc:
+            log.exception("could not remove the %s environment", device.backend)
+            return {"ok": False, "error": f"Could not remove it: {exc}. Close anything using it "
+                                          "and try again."}
+
     def comfyui_open(self) -> None:
         self._launcher._open_url_async(comfyui.url())
 
@@ -1289,6 +1330,103 @@ class Launcher:
         except Exception as exc:
             log.exception("tray: %s failed", kind)
             self._js(f"window.showError({_js_string(str(exc))})")
+
+    def begin_switch(self, accel_id: str) -> None:
+        """Move the service to the other card, in the window."""
+        log.info("switch to %s requested", accel_id)
+        if self.settings_window is not None:
+            with contextlib.suppress(Exception):
+                self.settings_window.destroy()
+            self.settings_window = None
+        threading.Thread(target=self._switch, args=(accel_id,), name="switch",
+                         daemon=True).start()
+
+    def _notify(self, title: str, message: str) -> None:
+        """Say something that needs no answer. The platform's own dialog has only OK and Cancel,
+        and either one dismisses it."""
+        with contextlib.suppress(Exception):
+            import webview
+
+            webview.windows[0].create_confirmation_dialog(title, message)
+
+    def _switch(self, target: str) -> None:
+        """Switch to a card whose environment is built, or build it first, then start again.
+
+        Nothing is removed. A card that is built takes seconds; one that is not is built beside
+        the one in use, and if that does not finish the one in use is put back as it was and the
+        service starts on it again -- the earlier version removed the working environment first
+        and could leave a machine with none.
+        """
+        build = None
+        label = accel.LABELS.get(target, target)
+        try:
+            self.service.unwatch()
+            self.service.stop()
+
+            self.set_window_size(SETUP_SIZE)
+            self.window.load_url(str(UI_DIR / "progress.html"))
+            self.show_window()
+            time.sleep(1.0)
+            self._js(f"window.setBrandBackground({_js_string(brand.page_background())})")
+            self._js(f"window.setMark({_js_string(_mark_data_uri())})")
+
+            if environments.is_installed(target):
+                self._set_step(f"Switching to {label}", None, "already installed, nothing to download", 0)
+                environments.activate(target)
+                if provision.environment_is_stale():
+                    # Built by an earlier version: bring it up to this one's packages, which
+                    # setup_env does by installing only what differs.
+                    reach = connectivity.check()
+                    if reach.ok:
+                        self._set_step("Updating the environment", None,
+                                       "this version changed its packages", 0)
+                        provision.run(
+                            on_phase=lambda key, _l: self._js(f"window.setPhase({_js_string(key)})"),
+                            on_progress=self._report_progress,
+                            on_phases=self._publish_phases,
+                        )
+                    else:
+                        log.warning("switch: cannot reach %s; keeping the packages as they are",
+                                    ", ".join(host[0] for host in reach.unreachable))
+            else:
+                # Before anything is moved: a machine with no connection is told so, and what it
+                # has stays as it is.
+                self._set_step("Checking the internet connection", None, "", 0)
+                reach = connectivity.check()
+                if not reach.ok:
+                    raise RuntimeError("\n".join(connectivity.explain(reach)[:2]))
+                build = environments.begin_build(target)
+                accel.remember(target)
+                provision.run(
+                    on_phase=lambda key, _l: self._js(f"window.setPhase({_js_string(key)})"),
+                    on_progress=self._report_progress,
+                    on_phases=self._publish_phases,
+                )
+                environments.drop_strata()
+                build = None
+
+            self.service.start(on_wait=lambda seconds: self._set_step(
+                "Starting the service", None, "loading the GPU runtime", seconds))
+            self.service.watch(self._service_lost, on_restarted=self._service_restarted)
+            self.reload_window()
+            log.info("switch to %s: finished", target)
+        except Exception as exc:
+            log.exception("switch to %s failed", target)
+            if build is not None:
+                environments.abort_build(build)
+            # Back on what was working, if there was one.
+            reason = str(exc).strip().splitlines()[0] if str(exc).strip() else "it did not finish"
+            try:
+                self.service.start()
+                self.service.watch(self._service_lost, on_restarted=self._service_restarted)
+                self.reload_window()
+            except Exception:
+                log.exception("switch: could not start the service again")
+                self._present_failure(
+                    f"Switching to {label} did not finish", reason, str(exc), can_open_log=True)
+                return
+            self._notify(f"Could not switch to {label}",
+                         f"{reason}\n\nThe previous setup was put back and is running.")
 
     def begin_repair(self) -> None:
         """Stop the service, clear the environment, and set up again in the window."""

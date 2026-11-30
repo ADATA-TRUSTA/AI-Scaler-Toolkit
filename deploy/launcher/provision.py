@@ -25,7 +25,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from . import accel as accel_mod
-from . import applog, config, env_file, maintenance, progress, state
+from . import applog, config, env_file, environments, maintenance, progress, state
 
 log = applog.get("provision")
 
@@ -177,11 +177,13 @@ def check_disk() -> None:
         )
 
 
-def environment_interpreter() -> Path:
-    return config.venv_dir() / ("Scripts/python.exe" if config.IS_WINDOWS else "bin/python")
+def environment_interpreter(venv: Path | None = None) -> Path:
+    """The interpreter of an environment: the one in use unless another is named."""
+    venv = venv if venv is not None else config.venv_dir()
+    return venv / ("Scripts/python.exe" if config.IS_WINDOWS else "bin/python")
 
 
-def discard_broken_environment() -> bool:
+def discard_broken_environment(venv: Path | None = None) -> bool:
     """Remove an environment directory that is not an environment. True if it did.
 
     uv refuses to sync into one: "cannot be used because it is not a valid Python
@@ -198,10 +200,10 @@ def discard_broken_environment() -> bool:
     Nothing of value can be in it: without an interpreter and a pyvenv.cfg it cannot
     run, and uv would have to build it again from nothing either way.
     """
-    venv = config.venv_dir()
+    venv = venv if venv is not None else config.venv_dir()
     if not venv.exists():
         return False
-    if environment_interpreter().is_file() and (venv / "pyvenv.cfg").is_file():
+    if environment_interpreter(venv).is_file() and (venv / "pyvenv.cfg").is_file():
         return False
     log.warning("%s is not a usable environment (no interpreter or no pyvenv.cfg); "
                 "removing it so setup can build one", venv)
@@ -249,7 +251,9 @@ def build_env(accel: str | None = None) -> dict[str, str]:
     # uv would otherwise create .venv inside the payload directory. Keeping it in the
     # per-user data directory means a reinstall does not re-download it and the program
     # directory does not grow by gigabytes after setup.
-    env["UV_PROJECT_ENVIRONMENT"] = str(config.venv_dir())
+    # The environment of the card being set up, which is not the one in use while a second card
+    # is being added: that one is left as it is.
+    env["UV_PROJECT_ENVIRONMENT"] = str(config.venv_dir(accel))
     env["HF_HOME"] = str(config.hf_home())
     # Where setup_env finds the Visual C++ runtime to place beside torch and llama.
     # Passed rather than derived: the backend project is also run straight from a
@@ -300,8 +304,6 @@ def run(on_line: Callable[[str], None] | None = None,
              config.components_root(), free, config.MIN_FREE_DISK_GB)
     check_disk()
 
-    discard_broken_environment()
-
     port = state.service_port()
     written = env_file.ensure(port)
     log.info("env keys written: %s", ", ".join(written) if written else "none needed")
@@ -310,6 +312,8 @@ def run(on_line: Callable[[str], None] | None = None,
     log_path = config.log_dir() / "provision.log"
 
     accelerator_choice = accel_mod.settle(choose_accel)
+    target_env = config.venv_dir(accelerator_choice)
+    discard_broken_environment(target_env)
     if accelerator_choice and not accel_mod.forced():
         # Replaced, not filled in: a switch to the other card leaves the old value in a .env
         # that survives it, and the backend would go on reading the card that was given up.
@@ -326,7 +330,8 @@ def run(on_line: Callable[[str], None] | None = None,
     meter = progress.Meter(on_progress) if on_progress else None
 
     try:
-        return _run_setup(command, environment, log_path, meter, on_line, on_phase, on_phases)
+        return _run_setup(command, environment, log_path, meter, on_line, on_phase, on_phases,
+                          target_env)
     except Cancelled:
         raise
     except Exception as exc:
@@ -337,7 +342,8 @@ def run(on_line: Callable[[str], None] | None = None,
             meter.close()
 
 
-def _run_setup(command, environment, log_path, meter, on_line, on_phase, on_phases=None) -> str:
+def _run_setup(command, environment, log_path, meter, on_line, on_phase, on_phases=None,
+               venv: Path | None = None) -> str:
     seen_phase: str | None = None
     accelerator = ""
     tail: list[str] = []
@@ -425,7 +431,7 @@ def _run_setup(command, environment, log_path, meter, on_line, on_phase, on_phas
     # nothing checked its exit code, and the script carried on to the end. That has
     # been fixed in the script, but "provisioned" is this application's claim to its
     # user, so it is checked here against the one artefact that has to exist.
-    interpreter = environment_interpreter()
+    interpreter = environment_interpreter(venv)
     if not interpreter.is_file():
         raise RuntimeError(
             "Setup reported success but installed no Python environment "
@@ -434,8 +440,18 @@ def _run_setup(command, environment, log_path, meter, on_line, on_phase, on_phas
         )
 
     progress.record_package_count()
+    lock = lock_fingerprint()
     state.save({"provisioned": True, "accelerator": accelerator or None,
-                "environment_lock": lock_fingerprint()})
+                "environment_lock": lock})
+    if accelerator in config.ACCELERATORS:
+        # Written beside the packages, so the environment says which card it is for and what it
+        # was set up from wherever it is looked at later -- see environments.py.
+        try:
+            environments.write_marker(venv if venv is not None else config.venv_dir(accelerator),
+                                      accelerator, lock,
+                                      environments.llama_backend_of(config.llama_dir()))
+        except OSError:
+            log.exception("could not record the finished environment")
     log.info("provisioning complete, accelerator=%s", accelerator or "unknown")
     return accelerator
 

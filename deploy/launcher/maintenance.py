@@ -12,6 +12,7 @@ reaches tens of gigabytes -- so removing it is always a deliberate, separate dec
 
 from __future__ import annotations
 
+import os
 import shutil
 import sys
 from dataclasses import dataclass, field
@@ -87,6 +88,32 @@ def _extended(path: Path) -> str:
     return "\\\\?\\" + full
 
 
+def size_bytes(path: Path) -> int:
+    """Bytes under a directory, walked rather than asked, 0 if it is not there.
+
+    Hard links count every time they are met, so this is the most the directory can be
+    holding -- which is what someone deciding whether to remove it needs to know. Through the
+    long form of the path, for the same reason as remove_tree.
+    """
+    total = 0
+    stack = [_extended(path)]
+    while stack:
+        current = stack.pop()
+        try:
+            with os.scandir(current) as entries:
+                for entry in entries:
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(entry.path)
+                        elif entry.is_file(follow_symlinks=False):
+                            total += entry.stat(follow_symlinks=False).st_size
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return total
+
+
 def remove_tree(path: Path) -> None:
     """Remove a directory completely, or raise OSError.
 
@@ -128,14 +155,29 @@ def old_window_environment() -> None:
         log.info("removed the window environment an earlier version built: %s", path)
 
 
-def provisioning_output(*, dry_run: bool = False) -> Removal:
+def provisioning_output(*, dry_run: bool = False, everything: bool = False) -> Removal:
     """Everything setup_env put on this machine, and the launcher's own state.
 
     Deliberately not the model cache, and deliberately not the program directory --
     the installer owns that one.
+
+    A repair removes the environment in use and the llama runtime in place, which is what
+    it rebuilds. A machine can also hold the environment of the other card and that card's
+    llama runtime, kept so switching back is instant (see environments.py); those are left
+    for a repair, and removed only by a reset, which asks for everything.
     """
     result = Removal()
-    _remove(config.venv_dir(), "virtual environment", result, dry_run=dry_run)
+    if everything:
+        for venv in config.venv_candidates():
+            if venv.exists():
+                _remove(venv, "virtual environment", result, dry_run=dry_run)
+        if not any(venv.exists() for venv in config.venv_candidates()):
+            _remove(config.venv_dir(), "virtual environment", result, dry_run=dry_run)
+        llama = config.llama_dir()
+        for kept in sorted(llama.parent.glob(f"{llama.name}.*")) if llama.parent.is_dir() else []:
+            _remove(kept, "llama runtime kept for the other card", result, dry_run=dry_run)
+    else:
+        _remove(config.venv_dir(), "virtual environment", result, dry_run=dry_run)
     _remove(config.llama_dir(), "llama runtime", result, dry_run=dry_run)
     _remove(config.llama_build_dir(), "llama sources and build tree", result, dry_run=dry_run)
     _remove(config.legacy_llama_binary(), "llama binary (legacy location)", result, dry_run=dry_run)
