@@ -124,10 +124,11 @@ missing_build_tools() {
 }
 
 # Whether any GPU from this PCI vendor is present, read from sysfs: lspci is not on
-# every desktop, and this runs before anything is installed.
+# every desktop, and this runs before anything is installed. TRUSTA_DRM_DIR points it at
+# another tree, for the tests; nothing else sets it.
 has_gpu_vendor() {
   local v
-  for v in /sys/class/drm/card*/device/vendor; do
+  for v in "${TRUSTA_DRM_DIR:-/sys/class/drm}"/card*/device/vendor; do
     [[ -r "$v" && "$(<"$v")" == "$1" ]] && return 0
   done
   return 1
@@ -144,6 +145,23 @@ apt_wanted() {
     dpkg-query -W -f='${Status}' "$p" 2>/dev/null | grep -q "install ok installed" && continue
     apt-cache show "$p" >/dev/null 2>&1 && echo "$p"
   done
+}
+
+# Whether an Intel display adapter here is one the XPU build can drive: Arc, Iris Xe, and the
+# newer parts that are named neither (Intel Graphics, or a codename) -- not UHD or HD Graphics,
+# which are from before Xe. Most desktops with an NVIDIA card also carry one of those, and
+# asking for a password to install a runtime for it is a cost with nothing at the end. The
+# launcher's gpu.py draws the same line. Where lspci is not installed this cannot tell, and
+# says yes: the same call the Intel-only case makes.
+intel_gpu_is_xpu_class() {
+  command -v lspci >/dev/null 2>&1 || return 0
+  local line
+  while IFS= read -r line; do
+    [[ "$line" =~ (Iris|Xe|Arc) ]] && return 0
+    [[ "$line" =~ (UHD|HD)\ Graphics ]] && continue
+    return 0
+  done < <(lspci 2>/dev/null | grep -iE 'VGA|3D|Display' | grep -i 'intel')
+  return 1
 }
 
 # An Intel GPU takes the XPU build of torch and the Vulkan build of llama, and a stock
@@ -176,15 +194,22 @@ apt_wanted() {
 # this installs from whatever sources the machine has -- the PPA's builds when it is
 # there, the archive's when it is not.
 #
-# Not for NVIDIA, which takes the CUDA builds and needs none of it: the same rule as
-# preflight's, nvidia-smi first, and TRUSTA_ACCEL decides when it is set.
+# Beside an NVIDIA card too. This used to stop at nvidia-smi ("NVIDIA takes the CUDA builds
+# and needs none of it"), which was true while the CUDA build was the only one offered. The
+# launcher now lets a machine with both choose, and runs after this: an Intel choice made
+# with these missing fails its compute check several gigabytes in. So the packages come
+# for an Intel GPU whatever else is there -- except that beside NVIDIA the Intel part
+# has to be one the XPU build can drive, see intel_gpu_is_xpu_class -- and TRUSTA_ACCEL=cuda
+# still says no. Only what is missing is installed, so a machine that has them asks nothing.
 intel_gpu_packages() {
   case "${TRUSTA_ACCEL:-}" in
     cuda) return 0 ;;
     xpu) ;;
     *)
-      command -v nvidia-smi >/dev/null 2>&1 && return 0
       has_gpu_vendor 0x8086 || return 0
+      if command -v nvidia-smi >/dev/null 2>&1; then
+        intel_gpu_is_xpu_class || return 0
+      fi
       ;;
   esac
   apt_wanted libze1 libze-intel-gpu1 intel-opencl-icd libze-dev intel-ocloc \

@@ -190,10 +190,20 @@ def test_describe_offers_a_switch_only_with_two_real_cards(store, monkeypatch):
 # ---------------------------------------------------- what reaches setup_env
 
 
-def test_the_chosen_build_is_named_to_the_windows_script():
+def test_the_chosen_build_is_named_to_the_windows_script(monkeypatch):
+    monkeypatch.setattr(provision.config, "IS_WINDOWS", True)
     assert provision.build_command("xpu")[-2:] == ["-Accel", "xpu"]
     assert "-Accel" not in provision.build_command(None)
     assert "-Accel" not in provision.build_command("rocm")
+
+
+def test_the_linux_script_is_told_through_the_environment_not_a_parameter(monkeypatch):
+    # setup_env.sh has TRUSTA_ACCEL and no -Accel; naming it twice would be a second source.
+    monkeypatch.setattr(provision.config, "IS_WINDOWS", False)
+    command = provision.build_command("xpu")
+    assert command[0] == "bash" and "-Accel" not in command
+    monkeypatch.delenv("TRUSTA_ACCEL", raising=False)
+    assert provision.build_env("xpu")["TRUSTA_ACCEL"] == "xpu"
 
 
 def test_the_chosen_build_is_named_to_the_environment(monkeypatch):
@@ -336,36 +346,66 @@ def test_quitting_mid_setup_is_not_a_failure(run_stubbed):
 
 
 # ------------------------------------------------------------------------- Linux
+#
+# There is nothing Linux-specific in choosing: an Intel card is a choice when its compute runtime
+# is installed, which gpu.py decides and these tests set. The old rule kept the Intel build out
+# beside an NVIDIA card because the runtime was not installed there; AppRun installs it now.
 
 
 @pytest.fixture
-def linux(monkeypatch):
-    monkeypatch.setattr(accel.config, "IS_WINDOWS", False)
-    monkeypatch.setattr(accel, "LINUX_OFFERS_BOTH", False)
+def linux_machine(monkeypatch):
+    """gpu.detect_devices on Linux with an NVIDIA card (from nvidia-smi) and an Intel one (lspci)."""
+    monkeypatch.setattr(gpu.config, "IS_WINDOWS", False)
+    monkeypatch.setattr(gpu, "_nvidia_devices", lambda: [RTX])
+    monkeypatch.setattr(gpu, "_linux_adapters", lambda: [
+        {"Name": "Intel Corporation Battlemage G21 [Intel Arc B580]", "PNPDeviceID": "VEN_8086",
+         "DriverVersion": ""}])
+    monkeypatch.setattr(gpu, "_linux_intel_signal", lambda: False)
+    monkeypatch.setattr(gpu, "_drm_vendor_ids", lambda: set())
+    return monkeypatch
 
 
-def test_linux_does_not_offer_intel_beside_nvidia_yet(linux):
-    r = accel.resolve([RTX, ARC, CPU])
+def test_linux_offers_both_cards_when_the_intel_runtime_is_installed(linux_machine):
+    linux_machine.setattr(gpu, "_level_zero_present", lambda: True)
+    r = accel.resolve(gpu.detect_devices())
+    assert (r.accel, r.source) == (None, "ask")
+    assert [o.accel for o in r.options] == ["cuda", "xpu"]
+
+
+def test_linux_does_not_offer_an_intel_card_whose_runtime_is_missing(linux_machine):
+    linux_machine.setattr(gpu, "_level_zero_present", lambda: False)
+    found = gpu.detect_devices()
+    intel = next(d for d in found if d.vendor == "intel")
+    assert not intel.usable and "apt install" in intel.note       # listed, and told how to fix it
+    r = accel.resolve(found)
     assert (r.accel, r.source) == ("cuda", "only")
 
 
-def test_linux_still_keeps_an_install_that_is_already_intel(linux):
-    r = accel.resolve([RTX, ARC, CPU], stored="xpu")
-    assert (r.accel, r.source) == ("xpu", "chosen")
+def test_linux_intel_found_only_by_the_kernel_needs_the_runtime_too(monkeypatch):
+    monkeypatch.setattr(gpu.config, "IS_WINDOWS", False)
+    monkeypatch.setattr(gpu, "_nvidia_devices", lambda: [])
+    monkeypatch.setattr(gpu, "_linux_adapters", lambda: [])        # no lspci on this machine
+    monkeypatch.setattr(gpu, "_linux_intel_signal", lambda: True)
+    monkeypatch.setattr(gpu, "_drm_vendor_ids", lambda: set())
+    monkeypatch.setattr(gpu, "_level_zero_present", lambda: False)
+    assert not next(d for d in gpu.detect_devices() if d.vendor == "intel").usable
+    monkeypatch.setattr(gpu, "_level_zero_present", lambda: True)
+    assert next(d for d in gpu.detect_devices() if d.vendor == "intel").usable
 
 
-def test_linux_with_only_an_intel_card_is_unaffected(linux):
-    assert accel.resolve([ARC, CPU]).accel == "xpu"
+def test_windows_never_asks_about_the_linux_runtime(monkeypatch):
+    monkeypatch.setattr(gpu.config, "IS_WINDOWS", True)
+    monkeypatch.setattr(gpu, "_nvidia_devices", lambda: [])
+    monkeypatch.setattr(gpu, "_windows_adapters", lambda: [
+        {"Name": "Intel(R) Arc(TM) B580 Graphics", "PNPDeviceID": "VEN_8086&DEV_E20B",
+         "DriverVersion": "32.0.101.8974"}])
+    monkeypatch.setattr(gpu, "_level_zero_present", lambda: pytest.fail("asked on Windows"))
+    assert next(d for d in gpu.detect_devices() if d.vendor == "intel").usable
 
 
-def test_linux_hides_the_switch(linux, store, monkeypatch):
+def test_the_switch_is_offered_on_linux_with_two_usable_cards(store, monkeypatch):
     cards(monkeypatch, RTX, ARC)
-    assert not accel.describe()["can_switch"]
-
-
-def test_linux_asks_again_once_apprun_installs_the_intel_runtime(linux, monkeypatch):
-    monkeypatch.setattr(accel, "LINUX_OFFERS_BOTH", True)
-    assert accel.resolve([RTX, ARC, CPU]).source == "ask"
+    assert accel.describe()["can_switch"]
 
 
 # ----------------------------------------------------- what the backend is told
@@ -382,17 +422,17 @@ def test_the_backend_env_says_nothing_until_something_is_chosen(store):
 
 def test_the_backend_env_is_updated_when_the_build_changes(run_stubbed, monkeypatch):
     written = []
-    monkeypatch.setattr(provision.env_file, "set_key", lambda key, value: written.append((key, value)))
+    monkeypatch.setattr(provision.environments, "sync_backend_env", written.append)
     run_stubbed(RuntimeError("stop here"))
     with pytest.raises(RuntimeError):
         provision.run()
-    assert written == [("TRUSTA_ACCEL", "xpu")]
+    assert written == ["xpu"]
 
 
 def test_a_build_forced_by_the_environment_is_not_written_into_the_backend_env(
         run_stubbed, monkeypatch):
     written = []
-    monkeypatch.setattr(provision.env_file, "set_key", lambda key, value: written.append(key))
+    monkeypatch.setattr(provision.environments, "sync_backend_env", written.append)
     monkeypatch.setenv("TRUSTA_ACCEL", "xpu")
     run_stubbed(RuntimeError("stop here"))
     with pytest.raises(RuntimeError):

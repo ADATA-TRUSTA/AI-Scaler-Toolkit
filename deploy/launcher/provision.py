@@ -317,7 +317,7 @@ def run(on_line: Callable[[str], None] | None = None,
     if accelerator_choice and not accel_mod.forced():
         # Replaced, not filled in: a switch to the other card leaves the old value in a .env
         # that survives it, and the backend would go on reading the card that was given up.
-        env_file.set_key("TRUSTA_ACCEL", accelerator_choice)
+        environments.sync_backend_env(accelerator_choice)
     command = build_command(accelerator_choice)
     environment = build_env(accelerator_choice)
     log.info("command    : %s", " ".join(command))
@@ -447,9 +447,10 @@ def _run_setup(command, environment, log_path, meter, on_line, on_phase, on_phas
         # Written beside the packages, so the environment says which card it is for and what it
         # was set up from wherever it is looked at later -- see environments.py.
         try:
+            llama = environments.LLAMA_FOR[accelerator]
+            environments.write_llama_marker(config.llama_dir(), llama)
             environments.write_marker(venv if venv is not None else config.venv_dir(accelerator),
-                                      accelerator, lock,
-                                      environments.llama_backend_of(config.llama_dir()))
+                                      accelerator, lock, llama)
         except OSError:
             log.exception("could not record the finished environment")
     log.info("provisioning complete, accelerator=%s", accelerator or "unknown")

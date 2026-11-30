@@ -1,6 +1,8 @@
 """One environment per card: where they live, switching between them, removing one."""
 
 import json
+import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -10,12 +12,15 @@ from launcher import comfyui, config, environments, maintenance, state
 
 @pytest.fixture
 def machine(monkeypatch, tmp_path):
-    """A Windows install under tmp_path, with state in memory and nothing installed yet."""
+    """An install under tmp_path on the platform the tests run on, with state in memory and nothing
+    installed yet. Not forced to Windows: maintenance.remove_tree and size_bytes go through
+    Windows' long-path form on Windows and plain paths elsewhere, and forcing the one onto a
+    host that is the other fails for a reason that has nothing to do with what is tested."""
     store: dict = {}
     monkeypatch.setattr(state, "get", lambda key: store.get(key))
     monkeypatch.setattr(state, "set", lambda key, value: store.__setitem__(key, value))
     monkeypatch.setattr(state, "save", lambda values: store.update(values))
-    monkeypatch.setattr(config, "IS_WINDOWS", True)
+    monkeypatch.setattr(config, "IS_WINDOWS", sys.platform == "win32")
     monkeypatch.setattr(config, "service_root", lambda: tmp_path / "service")
     llama = tmp_path / "backend" / "service" / "utils" / "llama-bin"
     monkeypatch.setattr(config, "llama_dir", lambda: llama)
@@ -29,12 +34,19 @@ def machine(monkeypatch, tmp_path):
 
 
 def make_env(path: Path, accel: str | None, *, marker: bool = True, lock: str = "abc") -> Path:
-    """A directory that looks like an environment. `accel` is what its torch is built for."""
-    (path / "Scripts").mkdir(parents=True)
-    (path / "Scripts" / "python.exe").write_bytes(b"")
+    """A directory that looks like an environment, in the layout of the platform being run.
+    `accel` is what its torch is built for."""
+    if config.IS_WINDOWS:
+        return _build_env(path, accel, marker, lock, "Scripts/python.exe", "Lib/site-packages")
+    return _build_env(path, accel, marker, lock, "bin/python", "lib/python3.12/site-packages")
+
+
+def _build_env(path: Path, accel, marker, lock, python: str, site: str) -> Path:
+    (path / python).parent.mkdir(parents=True)
+    (path / python).write_bytes(b"")
     if accel:
         tag = {"cuda": "+cu130", "xpu": "+xpu"}[accel]
-        (path / "Lib" / "site-packages" / f"torch-2.13.0{tag}.dist-info").mkdir(parents=True)
+        (path / site / f"torch-2.13.0{tag}.dist-info").mkdir(parents=True)
     if marker and accel:
         environments.write_marker(path, accel, lock, environments.LLAMA_FOR[accel])
     return path
@@ -89,13 +101,6 @@ def test_the_environment_in_use_is_the_one_state_says(machine):
     assert config.venv_dir() == machine.root / "service" / ".venv-xpu"
     machine.store["accelerator"] = "cuda"
     assert config.venv_dir() == machine.root / "service" / ".venv"
-
-
-def test_elsewhere_there_is_one_environment(machine, monkeypatch):
-    monkeypatch.setattr(config, "IS_WINDOWS", False)
-    machine.store["accelerator"] = "xpu"
-    assert config.venv_dir("xpu") == machine.root / "service" / ".venv"
-    assert config.venv_dir("cuda") == machine.root / "service" / ".venv"
 
 
 # ------------------------------------------------------------------- what is installed
@@ -394,3 +399,136 @@ def test_two_unmarked_environments_and_no_word_from_state_are_left_alone(machine
     make_env(machine.root / "service" / ".venv-xpu", "xpu", marker=False)
     machine.store.update(provisioned=True)
     assert environments.installed_accels() == []
+
+
+# --------------------------------------------------------------- Linux has them too
+
+
+@pytest.fixture
+def linux(machine, monkeypatch):
+    """The same machine, as Linux: bin/python, lib/pythonX/site-packages."""
+    monkeypatch.setattr(config, "IS_WINDOWS", False)
+    return machine
+
+
+def make_linux_env(path: Path, accel: str | None, *, marker: bool = True, lock: str = "abc") -> Path:
+    return _build_env(path, accel, marker, lock, "bin/python", "lib/python3.12/site-packages")
+
+
+def test_on_linux_a_second_card_gets_its_own_environment_too(linux):
+    make_linux_env(linux.root / "service" / ".venv", "cuda")
+    assert config.venv_dir("cuda") == linux.root / "service" / ".venv"
+    assert config.venv_dir("xpu") == linux.root / "service" / ".venv-xpu"
+    make_linux_env(linux.root / "service" / ".venv-xpu", "xpu")
+    assert environments.installed_accels() == ["cuda", "xpu"]
+
+
+def test_on_linux_an_environment_from_before_markers_is_read_from_its_torch(linux):
+    make_linux_env(linux.root / "service" / ".venv", "xpu", marker=False)
+    assert config.venv_accelerator(linux.root / "service" / ".venv") == "xpu"
+    assert config.venv_dir("cuda") == linux.root / "service" / ".venv-cuda"
+
+
+def test_a_llama_runtime_says_what_it_is_by_its_marker_not_by_its_file_names(machine):
+    # A Linux build links its backends in or names them differently from a Windows release; the
+    # marker is a fact where the names are a guess.
+    bare = make_llama(machine.root / "bare", "cpu")                  # just llama-server
+    environments.write_llama_marker(bare, "vulkan")
+    assert environments.llama_backend_of(bare) == "vulkan"
+    contradicted = make_llama(machine.root / "named", "cuda")
+    environments.write_llama_marker(contradicted, "vulkan")
+    assert environments.llama_backend_of(contradicted) == "vulkan"
+    assert environments.llama_backend_of(make_llama(machine.root / "unmarked", "cuda")) == "cuda"
+
+
+def test_a_marker_that_says_nonsense_is_ignored(machine):
+    odd = make_llama(machine.root / "odd", "cuda")
+    (odd / environments.LLAMA_MARKER).write_text("rocm\n", encoding="utf-8")
+    assert environments.llama_backend_of(odd) == "cuda"
+
+
+def test_adopting_an_install_also_marks_its_llama_runtime(machine):
+    make_env(machine.root / "service" / ".venv", "cuda", marker=False)
+    make_llama(machine.llama, "cuda")
+    machine.store.update(provisioned=True, accelerator="cuda")
+    environments.installed_accels()
+    assert (machine.llama / environments.LLAMA_MARKER).read_text(encoding="utf-8").strip() == "cuda"
+
+
+def test_switching_tells_the_backend_the_card_and_only_on_linux_where_vllm_is(machine, monkeypatch):
+    # vLLM is Linux's: a Windows backend has no use for where its environment is, and must not be
+    # handed a directory to look in.
+    both_installed(machine)
+    environments.activate("xpu")
+    assert ("TRUSTA_ACCEL", "xpu") in machine.keys
+    assert any(key == "VLLM_SERVER_PROJECT_DIR" for key, _ in machine.keys) is (
+        not config.IS_WINDOWS)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks, which Windows keeps for admins")
+def test_on_linux_switching_also_points_vllm_at_the_environment_now_in_use(linux):
+    make_linux_env(linux.root / "service" / ".venv", "cuda", lock="cudalock")
+    make_linux_env(linux.root / "service" / ".venv-xpu", "xpu", lock="xpulock")
+    make_llama(linux.llama, "cuda")
+    make_llama(linux.llama.with_name("llama-bin.vulkan"), "vulkan")
+    linux.store.update(provisioned=True, accelerator="cuda", accel_choice="cuda")
+
+    environments.activate("xpu")
+    project = linux.root / "service" / "vllm-xpu"
+    assert ("VLLM_SERVER_PROJECT_DIR", str(project)) in linux.keys
+    # what the backend does with it: <dir>/.venv/bin/python
+    assert (project / ".venv").is_symlink()
+    assert (project / ".venv" / "bin" / "python").is_file()
+    assert Path(os.readlink(project / ".venv")) == linux.root / "service" / ".venv-xpu"
+
+    linux.keys.clear()
+    environments.activate("cuda")
+    assert ("VLLM_SERVER_PROJECT_DIR", str(linux.root / "service")) in linux.keys
+    assert (linux.root / "service" / ".venv" / "bin" / "python").is_file()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks, which Windows keeps for admins")
+def test_the_vllm_directory_is_made_once_and_repaired_if_it_points_elsewhere(linux):
+    from launcher import env_file
+
+    make_linux_env(linux.root / "service" / ".venv", "cuda")
+    make_linux_env(linux.root / "service" / ".venv-xpu", "xpu")
+    first = env_file.vllm_project_dir("xpu")
+    assert env_file.vllm_project_dir("xpu") == first
+    link = first / ".venv"
+    link.unlink()
+    os.symlink(linux.root / "service" / ".venv", link, target_is_directory=True)   # pointing at the wrong one
+    assert env_file.vllm_project_dir("xpu") == first
+    assert Path(os.readlink(link)) == linux.root / "service" / ".venv-xpu"
+
+
+def test_the_first_environment_needs_no_vllm_directory_of_its_own(linux):
+    from launcher import env_file
+
+    make_linux_env(linux.root / "service" / ".venv", "cuda")
+    assert env_file.vllm_project_dir("cuda") == linux.root / "service"
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="needs symlinks, which Windows keeps for admins")
+def test_removing_a_card_on_linux_takes_its_vllm_directory_with_it(linux):
+    from launcher import env_file
+
+    make_linux_env(linux.root / "service" / ".venv", "cuda")
+    make_linux_env(linux.root / "service" / ".venv-xpu", "xpu")
+    make_llama(linux.llama, "cuda")
+    linux.store.update(provisioned=True, accelerator="cuda", accel_choice="cuda")
+    project = env_file.vllm_project_dir("xpu")
+    assert (project / ".venv").is_symlink()
+    environments.remove("xpu")
+    assert not project.exists()                       # not left linking to something that is gone
+    assert not (linux.root / "service" / ".venv-xpu").exists()
+    assert (linux.root / "service" / ".venv" / "bin" / "python").is_file()
+
+
+def test_a_reset_also_takes_the_vllm_directories(wipeable):
+    (wipeable.root / "service" / "vllm-xpu").mkdir()
+    result = maintenance.provisioning_output(dry_run=True, everything=True)
+    assert any("vLLM directory" in label for label in result.removed)
+    # a repair leaves them: they belong to an environment it does not touch
+    assert not any("vLLM directory" in label
+                   for label in maintenance.provisioning_output(dry_run=True).removed)

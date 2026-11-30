@@ -18,19 +18,11 @@ import re
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from . import applog, config, gpu, state
+from . import applog, gpu, state
 
 log = applog.get("accel")
 
 ACCELS = ("cuda", "xpu")
-
-# Whether a Linux machine with an NVIDIA card is offered the Intel build as well. It is not,
-# for now: AppRun installs the Intel compute runtime (Level Zero, the Vulkan toolchain)
-# before the launcher starts, and skips it whenever nvidia-smi answers, so an Intel choice
-# made afterwards fails the XPU check several gigabytes in -- and, with nowhere to go but
-# the same screen, would fail again on every start. Set this once AppRun installs those
-# packages for an Intel card that is not the only one. TRUSTA_ACCEL=xpu still works.
-LINUX_OFFERS_BOTH = False
 
 # Roughly what a first install downloads, so the choice can say so before it is made.
 # Same figures ComfyUI's card shows for the same builds.
@@ -88,14 +80,11 @@ def options(found: list[gpu.Device] | None = None) -> list[Option]:
 def choosable(opts: list[Option]) -> list[Option]:
     """The options a person can be asked to pick between.
 
-    Not the same as the ones that exist: an old Intel part is only ever a fallback, and
-    on Linux the Intel build is not offered beside an NVIDIA card (LINUX_OFFERS_BOTH).
-    Both still count as available -- a machine that already runs one keeps running it.
+    Not the same as the ones that exist: an old Intel part is only ever a fallback. On Linux
+    an Intel card whose compute runtime is not installed is not an option at all (gpu.py lists
+    it as unusable), which is what keeps the choice from offering an install that can only fail.
     """
-    real = [o for o in opts if not o.legacy]
-    if not config.IS_WINDOWS and not LINUX_OFFERS_BOTH and any(o.accel == "cuda" for o in real):
-        real = [o for o in real if o.accel == "cuda"]
-    return real
+    return [o for o in opts if not o.legacy]
 
 
 @dataclass(frozen=True)

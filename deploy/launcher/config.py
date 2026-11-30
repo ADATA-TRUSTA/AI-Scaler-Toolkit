@@ -457,17 +457,14 @@ def venv_dir(accel: str | None = None) -> Path:
     See components_root for which directory that is and why. uv would otherwise create .venv
     inside the backend project, so provision.py passes this through UV_PROJECT_ENVIRONMENT.
 
-    On Windows a machine can hold one environment per card, because the cuda and xpu builds of
-    torch cannot share one and rebuilding to switch back and forth costs ten minutes each way.
-    The first one built is .venv, as it always was; a second is .venv-<card>. An environment
+    A machine can hold one environment per card, because the cuda and xpu builds of torch
+    cannot share one and rebuilding to switch back and forth costs ten minutes each way. The
+    first one built is .venv, as it always was; a second is .venv-<card>. An environment
     cannot be renamed -- its scripts and pyvenv.cfg carry absolute paths -- so which card a
-    directory is for is read from the directory, not from its name. Elsewhere there is one,
-    .venv, as before: on Linux an NVIDIA machine is not offered the Intel build at all.
+    directory is for is read from the directory, not from its name.
     """
     root = service_root()
     legacy = root / ".venv"
-    if not IS_WINDOWS:
-        return legacy
     accel = accel if accel in ACCELERATORS else active_accelerator()
     if accel is None:
         return legacy

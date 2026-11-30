@@ -176,6 +176,9 @@ def provisioning_output(*, dry_run: bool = False, everything: bool = False) -> R
         llama = config.llama_dir()
         for kept in sorted(llama.parent.glob(f"{llama.name}.*")) if llama.parent.is_dir() else []:
             _remove(kept, "llama runtime kept for the other card", result, dry_run=dry_run)
+        service = config.service_root()
+        for project in sorted(service.glob("vllm-*")) if service.is_dir() else []:
+            _remove(project, "vLLM directory of a card's environment", result, dry_run=dry_run)
     else:
         _remove(config.venv_dir(), "virtual environment", result, dry_run=dry_run)
     _remove(config.llama_dir(), "llama runtime", result, dry_run=dry_run)

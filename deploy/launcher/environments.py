@@ -69,8 +69,27 @@ def write_marker(venv: Path, accelerator: str, lock: str, llama: str | None) -> 
     }) + "\n", encoding="utf-8")
 
 
+LLAMA_MARKER = ".trusta-llama"
+
+
+def write_llama_marker(directory: Path, backend: str | None) -> None:
+    """Say, inside a llama runtime, which build it is. Setup's output names its files by
+    platform and by how it was built (ggml-cuda.dll, libggml-cuda.so, or neither when the
+    backends are linked in), so a name is a guess where this is a fact."""
+    if backend and directory.is_dir():
+        (directory / LLAMA_MARKER).write_text(backend + "\n", encoding="utf-8")
+
+
 def llama_backend_of(directory: Path) -> str | None:
-    """Which llama build a runtime directory holds: "cuda", "vulkan", "cpu", or None."""
+    """Which llama build a runtime directory holds: "cuda", "vulkan", "cpu", or None.
+
+    By its marker when it has one, else by the names of its files."""
+    try:
+        said = (directory / LLAMA_MARKER).read_text(encoding="utf-8").strip()
+        if said in ("cuda", "vulkan", "cpu"):
+            return said
+    except OSError:
+        pass
     try:
         names = [entry.name.lower() for entry in directory.iterdir()]
     except OSError:
@@ -119,6 +138,8 @@ def adopt_existing() -> None:
     if path is None or (path / config.ENV_MARKER).is_file():
         return
     llama = llama_backend_of(config.llama_dir())
+    if llama_backend_of(config.llama_dir()) is not None:
+        write_llama_marker(config.llama_dir(), llama)
     try:
         write_marker(path, accel, state.get("environment_lock") or "", llama)
         log.info("adopted %s as the %s environment", path, accel)
@@ -211,6 +232,15 @@ def drop_strata() -> None:
             log.exception("could not remove %s", strata)
 
 
+def sync_backend_env(accel_name: str) -> None:
+    """Tell the backend which card it is on: TRUSTA_ACCEL, and on Linux where vLLM's environment
+    is (see env_file.vllm_project_dir). Replaced, not filled in: a switch leaves the old values
+    in a .env that survives it."""
+    env_file.set_key("TRUSTA_ACCEL", accel_name)
+    if not config.IS_WINDOWS:
+        env_file.set_key("VLLM_SERVER_PROJECT_DIR", str(env_file.vllm_project_dir(accel_name)))
+
+
 def activate(target: str) -> None:
     """Make an environment that is already built the one the service runs on.
 
@@ -226,7 +256,7 @@ def activate(target: str) -> None:
         marker = read_marker(env_path(target))
         state.save({"accelerator": target, "accel_choice": target,
                     "environment_lock": marker.get("lock") or None})
-        env_file.set_key("TRUSTA_ACCEL", target)
+        sync_backend_env(target)
     except Exception as exc:
         _undo(moves)
         state.save(before)
@@ -283,9 +313,9 @@ def abort_build(build: Build) -> None:
     state.save({"accel_choice": build.previous})
     if build.previous:
         try:
-            env_file.set_key("TRUSTA_ACCEL", build.previous)
+            sync_backend_env(build.previous)
         except OSError:
-            log.exception("could not put TRUSTA_ACCEL back")
+            log.exception("could not put the backend's card settings back")
 
 
 # -------------------------------------------------------------------------------- removing
@@ -308,5 +338,10 @@ def remove(accel: str) -> int:
     maintenance.remove_tree(path)
     if kept.is_dir():
         maintenance.remove_tree(kept)
+    # On Linux, the directory that pointed the backend's vLLM lookup at this environment: a link
+    # to something that is gone is worse than no link (see env_file.vllm_project_dir).
+    project = path.parent / ("vllm-" + path.name.removeprefix(".venv-"))
+    if path.name != ".venv" and project.is_dir():
+        maintenance.remove_tree(project)
     log.info("removed the %s environment (%s) freeing up to %d bytes", accel, path, freed)
     return freed

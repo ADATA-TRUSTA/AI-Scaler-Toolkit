@@ -12,6 +12,7 @@ Deciding what to do about the answer is accel.py's job; this only reports it.
 
 from __future__ import annotations
 
+import ctypes.util
 import json
 import re
 import shutil
@@ -176,6 +177,23 @@ def _drm_vendor_ids() -> set[str]:
     return ids
 
 
+def _level_zero_present() -> bool:
+    """Whether the Intel compute runtime (Level Zero) is installed, on Linux.
+
+    PyTorch's XPU build talks to the card through it, so an Intel GPU without it cannot be
+    used however well the kernel sees it: the compute check fails several gigabytes in. The
+    application installs it on its first start (AppRun), asking for a password, and a person can
+    decline; a card whose runtime is not there is listed, and not offered.
+    """
+    return ctypes.util.find_library("ze_loader") is not None
+
+
+_LEVEL_ZERO_MISSING = (
+    "The Intel compute runtime is not installed. The application offers to install it when it "
+    "starts; or run: sudo apt install libze1 libze-intel-gpu1 intel-opencl-icd"
+)
+
+
 def _linux_intel_signal() -> bool:
     """An Intel GPU on Linux by the kernel's account, for when lspci did not show one."""
     if any(Path("/dev/dri").glob("renderD*")):
@@ -224,6 +242,8 @@ def detect_devices() -> list[Device]:
                                        "missing or broken. Install the driver from NVIDIA."))
         elif vendor == "intel":
             usable, note = _intel_note(driver)
+            if usable and not config.IS_WINDOWS and not _level_zero_present():
+                usable, note = False, _LEVEL_ZERO_MISSING
             devices.append(Device(id=f"xpu:{index}", backend="xpu", vendor="intel",
                                   name=name, index=index, memory_mb=None, driver=driver,
                                   usable=usable, note=note))
@@ -233,8 +253,10 @@ def detect_devices() -> list[Device]:
                                   note="AMD cards are not supported by this build yet."))
     if not config.IS_WINDOWS:
         if not any(d.vendor == "intel" for d in devices) and _linux_intel_signal():
+            present = _level_zero_present()
             devices.append(Device(id="xpu:0", backend="xpu", vendor="intel", name="Intel GPU",
-                                  index=0, memory_mb=None, driver="", usable=True, note=""))
+                                  index=0, memory_mb=None, driver="", usable=present,
+                                  note="" if present else _LEVEL_ZERO_MISSING))
         if not any(d.vendor == "amd" for d in devices) and _PCI_VENDOR_AMD in _drm_vendor_ids():
             devices.append(Device(id="amd:0", backend="", vendor="amd", name="AMD GPU",
                                   index=0, memory_mb=None, driver="", usable=False,

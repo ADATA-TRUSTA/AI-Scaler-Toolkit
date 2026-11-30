@@ -13,6 +13,7 @@ would throw away both.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from . import accel, applog, config
@@ -40,6 +41,32 @@ def read_keys(path: Path) -> dict[str, str]:
         key, _, value = stripped.partition("=")
         values[key.strip()] = value.strip()
     return values
+
+
+def vllm_project_dir(accel_name: str | None = None) -> Path:
+    """The directory the backend should look in for vLLM's environment, on Linux.
+
+    The backend finds vLLM's interpreter at <VLLM_SERVER_PROJECT_DIR>/.venv/bin/python and has no
+    other way to be told. The first environment on a machine is .venv, so the service directory
+    serves. Another card's is .venv-<card>, which the backend would never find; so it gets a
+    directory of its own holding a .venv that is a link to it. Made here, idempotently, because
+    both the first run and a switch need it. Never called on Windows, where there is no vLLM.
+    """
+    venv = config.venv_dir(accel_name)
+    if venv.name == ".venv":
+        return venv.parent
+    project = venv.parent / ("vllm-" + venv.name.removeprefix(".venv-"))
+    link = project / ".venv"
+    project.mkdir(parents=True, exist_ok=True)
+    try:
+        if link.is_symlink() and Path(os.readlink(link)) == venv:
+            return project
+        if link.is_symlink():
+            link.unlink()
+        os.symlink(venv, link, target_is_directory=True)
+    except OSError:
+        log.exception("could not link %s to %s", link, venv)
+    return project
 
 
 def desired(port: int) -> dict[str, str]:
@@ -76,7 +103,7 @@ def desired(port: int) -> dict[str, str]:
         # without vLLM in it, and every vLLM load in an installed build failed with
         # "No module named 'vllm'". Measured on the Linux VM, where vLLM was installed
         # and importable from the environment this points at.
-        keys["VLLM_SERVER_PROJECT_DIR"] = str(config.venv_dir().parent)
+        keys["VLLM_SERVER_PROJECT_DIR"] = str(vllm_project_dir())
     return keys
 
 
