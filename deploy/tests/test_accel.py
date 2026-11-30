@@ -2,7 +2,7 @@
 
 import pytest
 
-from launcher import accel, gpu, preflight, provision
+from launcher import accel, env_file, gpu, preflight, provision
 from launcher.provision import Cancelled
 
 
@@ -366,3 +366,35 @@ def test_linux_hides_the_switch(linux, store, monkeypatch):
 def test_linux_asks_again_once_apprun_installs_the_intel_runtime(linux, monkeypatch):
     monkeypatch.setattr(accel, "LINUX_OFFERS_BOTH", True)
     assert accel.resolve([RTX, ARC, CPU]).source == "ask"
+
+
+# ----------------------------------------------------- what the backend is told
+
+
+def test_the_backend_env_carries_the_chosen_build(store):
+    store["accel_choice"] = "xpu"
+    assert env_file.desired(8571)["TRUSTA_ACCEL"] == "xpu"
+
+
+def test_the_backend_env_says_nothing_until_something_is_chosen(store):
+    assert "TRUSTA_ACCEL" not in env_file.desired(8571)
+
+
+def test_the_backend_env_is_updated_when_the_build_changes(run_stubbed, monkeypatch):
+    written = []
+    monkeypatch.setattr(provision.env_file, "set_key", lambda key, value: written.append((key, value)))
+    run_stubbed(RuntimeError("stop here"))
+    with pytest.raises(RuntimeError):
+        provision.run()
+    assert written == [("TRUSTA_ACCEL", "xpu")]
+
+
+def test_a_build_forced_by_the_environment_is_not_written_into_the_backend_env(
+        run_stubbed, monkeypatch):
+    written = []
+    monkeypatch.setattr(provision.env_file, "set_key", lambda key, value: written.append(key))
+    monkeypatch.setenv("TRUSTA_ACCEL", "xpu")
+    run_stubbed(RuntimeError("stop here"))
+    with pytest.raises(RuntimeError):
+        provision.run()
+    assert written == []

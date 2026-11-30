@@ -310,6 +310,10 @@ def run(on_line: Callable[[str], None] | None = None,
     log_path = config.log_dir() / "provision.log"
 
     accelerator_choice = accel_mod.settle(choose_accel)
+    if accelerator_choice and not accel_mod.forced():
+        # Replaced, not filled in: a switch to the other card leaves the old value in a .env
+        # that survives it, and the backend would go on reading the card that was given up.
+        env_file.set_key("TRUSTA_ACCEL", accelerator_choice)
     command = build_command(accelerator_choice)
     environment = build_env(accelerator_choice)
     log.info("command    : %s", " ".join(command))

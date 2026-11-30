@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from . import applog, config
+from . import accel, applog, config
 
 log = applog.get("env")
 
@@ -60,6 +60,13 @@ def desired(port: int) -> dict[str, str]:
         # uninstaller offers to keep that, and the install is cleared wholesale.
         "STRATA_DATA_DIR": str(config.strata_data_dir()),
     }
+    choice = accel.stored_choice()
+    if choice:
+        # The build the user chose, for the backend to read: on a machine with both an NVIDIA
+        # and an Intel card its Strata engine and its llama device suggestion otherwise go
+        # on NVIDIA first. Only filled in here; provisioning replaces it when it rebuilds
+        # for a different card (see provision.run).
+        keys["TRUSTA_ACCEL"] = choice
     if not config.IS_WINDOWS:
         # The directory that holds the environment, not the environment: the backend
         # looks for vLLM's interpreter at <VLLM_SERVER_PROJECT_DIR>/.venv/bin/python,
