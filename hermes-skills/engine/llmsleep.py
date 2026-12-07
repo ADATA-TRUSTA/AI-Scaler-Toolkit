@@ -34,13 +34,29 @@ crashed worker, a later job or `gen.py llm-return` can still return it.
 VIDGEN_LLM_RETURN=defer keeps it lent after a job (recast sets it for the many
 short jobs of one run, then returns it once at the end).
 
+The record names the process that lent the LLM (its owner), and lend() starts a
+guard: a small process outside the owner's process tree that waits for the
+owner to end. If the owner ends while the record still names it -- an agent's
+terminal timeout kills `gen.py` mid-render, and SIGKILL runs no `finally` -- the
+guard waits for ComfyUI's queue to empty, frees ComfyUI's models and gives the
+LLM back. Without it the LLM stayed unloaded and the agent's next request
+failed. A process that leaves the LLM lent on purpose (--keep-loaded, a
+deferred return) clears the owner first (keep_lent()).
+
+A record is also checked against the backend before it is trusted: one left
+behind after the LLM came back some other way (reloaded, or woken by a chat
+request) would make every later render skip lending and squeeze in beside it.
+
 Env:
   VIDGEN_LLM_SLEEP=off      never lend; hold VRAM back as before.
   VIDGEN_LLM_RETURN=defer   do not give the LLM back after this job.
+  VIDGEN_LLM_GUARD_WAIT_S   how long the guard waits for ComfyUI's queue to
+                            empty before giving the LLM back anyway (900).
 """
 from __future__ import annotations
 import json
 import os
+import subprocess
 import sys
 import time
 import urllib.error
@@ -79,6 +95,11 @@ _vram_cache: tuple[float, float | None] = (0.0, None)
 # once the card is down to what it held while the LLM slept, plus this margin.
 WAKE_MARGIN_GB = float(os.environ.get("VIDGEN_WAKE_VRAM_MARGIN_GB") or 1.0)
 WAKE_WAIT_S = float(os.environ.get("VIDGEN_WAKE_WAIT_S") or 20.0)
+
+# A killed `gen.py` leaves its render queued in ComfyUI, and the image can still be
+# collected with `gen.py status`. So the guard lets it finish before taking the card
+# back: an LLM woken beside a running render slows the render several times over.
+GUARD_WAIT_S = float(os.environ.get("VIDGEN_LLM_GUARD_WAIT_S") or 900.0)
 
 # /inference/status fields that describe the running model rather than the load
 # request. Only a fallback: the load body is normally built from the backend's
@@ -155,11 +176,29 @@ def on_render_card() -> bool:
     """
     root, desc, _ = _tree()
     cards = osmem.proc_vram_cards([root] + desc) if root else None
+    if cards is None:
+        return True                     # cannot tell: assume one shared card
     if not cards:
-        return True
+        # nvidia-smi answered and the LLM holds nothing on any NVIDIA card. That alone
+        # is no proof (an asleep or CPU-only LLM shows nothing either), but a backend
+        # that reports an Intel device has the LLM on another card than an NVIDIA
+        # render: AST's Strata on an Arc reports "sycl". Without this an LLM on the
+        # Intel card of a two-card box was taken for one on the render card, so the
+        # render told the user it was busy and trimmed the LLM's DRAM.
+        return not (paths.GPU_VENDOR == "nvidia" and _llm_on_intel())
     if paths.GPU_VENDOR and paths.GPU_VENDOR != "nvidia":
         return False                    # the LLM is on NVIDIA, the render is not
     return not paths.GPU_INDEX or paths.GPU_INDEX in cards
+
+
+def _llm_on_intel() -> bool:
+    """Does the backend report its loaded model on an Intel GPU (SYCL / XPU)?"""
+    try:
+        st = llmapi.status() or {}
+    except Exception:
+        return False
+    device = str(st.get("device") or "").lower()
+    return bool(st.get("loaded") or st.get("sleeping")) and (device == "sycl" or device.startswith("xpu"))
 
 
 def _llm_vram_cached(ttl: float = 20.0) -> float | None:
@@ -173,8 +212,52 @@ def _llm_vram_cached(ttl: float = 20.0) -> float | None:
     return gb
 
 
+def _read_lent() -> dict | None:
+    """The lent record; None when there is none, {} when it cannot be read (still lent)."""
+    try:
+        with open(LENT_FILE, encoding="utf-8") as f:
+            rec = json.load(f)
+        return rec if isinstance(rec, dict) else {}
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError):
+        return {}
+
+
+def _remove_lent() -> None:
+    try:
+        os.remove(LENT_FILE)
+    except FileNotFoundError:
+        pass
+
+
 def is_lent() -> bool:
-    return os.path.isfile(LENT_FILE)
+    """Is the LLM lent to a render right now?
+
+    A record whose LLM the backend reports loaded and awake is stale -- it was
+    reloaded by hand, or woken by a chat request while lent -- and is cleared:
+    trusted, it kept the next render from lending the LLM, and that render ran in
+    the 2 GB the LLM left free. A backend that cannot be asked leaves the record
+    alone.
+    """
+    if not os.path.isfile(LENT_FILE):
+        return False
+    st = llmapi.status()
+    if st and st.get("loaded") and not st.get("sleeping") and not st.get("is_loading"):
+        _say("the LLM is already back (loaded and awake); clearing the lent record it left")
+        _remove_lent()
+        return False
+    return True
+
+
+def keep_lent() -> None:
+    """Leave the LLM lent on purpose after this process ends (--keep-loaded, a
+    deferred return): the record then has no owner, so the guard does not give it
+    back. The next job that does not keep it lent, or `gen.py llm-return`, does."""
+    rec = _read_lent()
+    if rec and rec.get("owner") == os.getpid():
+        rec["owner"] = None
+        _write_lent(rec)
 
 
 def llm_vram_gb() -> float | None:
@@ -275,6 +358,7 @@ def _write_lent(rec: dict) -> None:
 def lend(reason: str = "") -> dict:
     """Take the LLM's GPU for a render. Never raises; {} = nothing was done."""
     if is_lent():
+        _adopt()
         return {"how": "already-lent"}
     st = llmapi.status()
     if not lendable(st) or st.get("sleeping"):
@@ -308,8 +392,10 @@ def lend(reason: str = "") -> dict:
            "freed_gb": round(before - after, 1) if before is not None and after is not None else None,
            # what the card held with the LLM away: the level to wait for before giving it back
            "asleep_gb": after,
-           "seconds": round(time.time() - t0, 1)}
+           "seconds": round(time.time() - t0, 1),
+           "owner": os.getpid()}
     _write_lent(rec)
+    _guard()
     _say("LLM %s for %s: %s GB of VRAM lent (%.1fs)"
          % ("asleep" if how == "sleep" else "unloaded", reason or "the render",
             rec["freed_gb"], rec["seconds"]))
@@ -339,8 +425,7 @@ def restore(tries: int = 6, wait_s: float = 5.0) -> dict:
     """Give a lent LLM back (wake or reload). Never raises."""
     if not is_lent():
         return {"returned": False, "why": "nothing lent"}
-    with open(LENT_FILE, encoding="utf-8") as f:
-        rec = json.load(f)
+    rec = _read_lent() or {}
     try:
         freed = _wait_card_freed(rec)
     except Exception as e:                     # a failed reading must not keep the LLM away
@@ -363,7 +448,7 @@ def restore(tries: int = 6, wait_s: float = 5.0) -> dict:
                     time.sleep(1)
                 else:
                     raise RuntimeError("model did not finish loading in 600 s")
-            os.remove(LENT_FILE)
+            _remove_lent()
             _say("LLM back (%s, %.1fs, after waiting %ss for the card to empty)"
                  % ("woken" if rec.get("how") == "sleep" else "reloaded", time.time() - t0,
                     freed.get("waited_s", "?")))
@@ -381,5 +466,126 @@ def give_back(lent: dict | None) -> dict:
     if not is_lent():
         return {"returned": False}
     if os.environ.get("VIDGEN_LLM_RETURN", "").lower() == "defer":
+        keep_lent()
         return {"returned": False, "deferred": True}
     return restore()
+
+
+# ---------------------------------------------------------------------------
+# The guard: gives the LLM back when its owner dies while it is lent.
+
+def _adopt() -> None:
+    """Take over a lent LLM nobody is guarding (kept lent, or its owner is gone),
+    so this job's death returns it too. One whose owner is alive stays with it."""
+    rec = _read_lent()
+    if not rec:                      # none, or unreadable: rewriting it would lose how it was lent
+        return
+    owner = rec.get("owner")
+    if owner == os.getpid() or (owner and osmem.pid_alive(owner)):
+        return
+    rec["owner"] = os.getpid()
+    _write_lent(rec)
+    _guard()
+
+
+def _detached() -> dict:
+    """Popen arguments for a process the owner's death does not take with it.
+
+    POSIX: its own session, so a kill aimed at the owner's process group misses
+    it. Windows: detached, in its own group, and out of the owner's job object
+    where one allows it.
+    """
+    if sys.platform == "win32":
+        return {"creationflags": 0x00000008 | 0x00000200 | 0x01000000}
+    return {"start_new_session": True}
+
+
+def _spawn(argv: list, **kw) -> subprocess.Popen:
+    opts = dict(stdin=subprocess.DEVNULL, close_fds=True, **_detached(), **kw)
+    try:
+        return subprocess.Popen(argv, **opts)
+    except OSError:
+        if sys.platform != "win32":
+            raise
+        opts["creationflags"] &= ~0x01000000    # the job does not allow breakaway
+        return subprocess.Popen(argv, **opts)
+
+
+def _guard() -> None:
+    """Start the guard for this process. Never raises.
+
+    It goes through a short-lived middle process, so the guard's parent is gone by
+    the time anything walks the owner's tree to kill it (Hermes stops a command's
+    whole tree, not just the command)."""
+    try:
+        _spawn([sys.executable, os.path.abspath(__file__), "_guard_spawn", str(os.getpid())],
+               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).wait(timeout=30)
+    except Exception as e:
+        _say("could not start the guard (%s); if this process is killed, give the LLM "
+             "back with vidgen's `gen.py llm-return`" % _err(e))
+
+
+def _guard_spawn(owner: int) -> None:
+    os.makedirs(paths.LOG_DIR, exist_ok=True)
+    with open(os.path.join(paths.LOG_DIR, "llm-guard.log"), "a", encoding="utf-8") as log:
+        _spawn([sys.executable, os.path.abspath(__file__), "_guard", str(owner)],
+               stdout=log, stderr=log)
+
+
+def _comfy(path: str, body: dict | None = None, timeout: float = 10):
+    """GET (or POST `body`) one ComfyUI endpoint on the first URL that answers."""
+    last = None
+    for base in paths.comfy_url_candidates():
+        data = None if body is None else json.dumps(body).encode()
+        req = urllib.request.Request(base.rstrip("/") + path, data=data,
+                                     headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                return json.loads(r.read().decode() or "{}")
+        except Exception as e:
+            last = e
+    raise last or RuntimeError("no ComfyUI URL")
+
+
+def _wait_comfy_idle(limit_s: float) -> dict:
+    """Wait until ComfyUI has nothing running or queued, at most `limit_s`."""
+    t0 = time.time()
+    while True:
+        try:
+            q = _comfy("/queue")
+        except Exception as e:
+            return {"comfy": "not reachable (%s)" % _err(e), "waited_s": round(time.time() - t0, 1)}
+        if not q.get("queue_running") and not q.get("queue_pending"):
+            return {"comfy": "idle", "waited_s": round(time.time() - t0, 1)}
+        if time.time() - t0 >= limit_s:
+            return {"comfy": "still busy", "waited_s": round(time.time() - t0, 1)}
+        time.sleep(2)
+
+
+def guard_run(owner: int, poll_s: float = 1.0) -> dict:
+    """Wait for `owner` to end; if the LLM is still lent in its name, give it back."""
+    while osmem.pid_alive(owner):
+        time.sleep(poll_s)
+    rec = _read_lent()
+    if not rec or rec.get("owner") != owner:
+        return {"returned": False, "why": "not lent by %d any more" % owner}
+    _say("pid %d ended with the LLM still lent to it; giving it back" % owner)
+    report = {"owner": owner, **_wait_comfy_idle(GUARD_WAIT_S)}
+    try:
+        _comfy("/free", {"unload_models": True, "free_memory": True}, timeout=30)
+        report["comfy_freed"] = True
+    except Exception as e:
+        report["comfy_freed"] = "failed (%s)" % _err(e)
+    report.update(restore())
+    report["at"] = time.strftime("%Y-%m-%d %H:%M:%S")
+    _say(json.dumps(report, ensure_ascii=False))
+    return report
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "_guard_spawn":
+        _guard_spawn(int(sys.argv[2]))
+    elif len(sys.argv) == 3 and sys.argv[1] == "_guard":
+        guard_run(int(sys.argv[2]))
+    else:
+        sys.exit("usage: llmsleep.py _guard <owner pid>")

@@ -74,9 +74,12 @@ do not touch the LLM.**
    LLM inference — the resident 35B on the same machine re-reads a dozen-plus GB of weights from SSD just to look at one boolean, competing with ComfyUI for memory
    and disk (measured: the whole render was about 28% slower). `--wait` polls ComfyUI inside Python and never touches the LLM:
    - **⚠️ Always run these commands with the `terminal` tool; do not wrap them in an `execute_code` subprocess.**
-     Only `terminal` can provide the two paths below — `background`/`notify_on_complete` are its parameters;
+     Only `terminal` can provide the two paths below — `background`/`notify` are its parameters;
      `execute_code` does not have them. Wrapped, you can only wait in the foreground until killed by the timeout, **hit in practice**.
-   - **Always use `background=true` + `notify_on_complete=true`; do not try to judge "will this one be fast".**
+   - **Always use `background=true` + `notify=true`; do not try to judge "will this one be fast".**
+     `notify` takes the boolean `true`, never a list of words: a list means "wake me when an output line matches",
+     and a word the render never prints leaves the finished video unreported (measured: `notify=["completed"]`
+     rendered the clip in 204 s and the user never heard back).
      The foreground wait budget is the terminal timeout (measured: killed at about 384 seconds), and the render-time estimate is a number tied to the GPU,
      which on a machine that has not been re-calibrated is naturally too low. Using a number that is wrong by default to decide whether to lock the session
      only buys you the convenience of "getting `file` in the same turn", which is not worth it. **Hit twice in practice**: once estimated 4 minutes,
@@ -116,7 +119,7 @@ On Linux these rows do not apply, but the right-hand answers still hold — the 
 | Look at an image / video | `imggen` (only generates images, cannot read them), writing a temp script | `vision_analyze` / `video_analyze`; **if unavailable, report the path to the user and move on** |
 | Stop rendering | Calling `/interrupt`, `/queue`, `/free` yourself | `gen.py stop` (does all three at once, and also gives memory back to the LLM) |
 | Can't find the job you just ran | Guessing the job_id, digging through `process list` | `gen.py status` (no argument = the most recent job) |
-| Run the skill | Wrapping it in `execute_code` (Windows paths get eaten by bash, measured turning into `C:UsersYou…`) | Use `terminal`, `background=true` + `notify_on_complete=true` |
+| Run the skill | Wrapping it in `execute_code` (Windows paths get eaten by bash, measured turning into `C:UsersYou…`) | Use `terminal`, `background=true` + `notify=true` |
 
 **One more with no exceptions: there is only one engine, and you should not run anything inside it directly — only run `gen.py`.**
 The engine is at `@@ENGINE@@`.
@@ -135,7 +138,7 @@ Those old copies were all removed on 2026-09-10,
 
 ## How to use it (one call)
 **Run with the `terminal` tool (do not wrap in `execute_code`), and always pass `background=true` +
-`notify_on_complete=true`.** No need to judge how long it will run — a foreground wait will always be killed by the terminal timeout, and
+`notify=true`.** No need to judge how long it will run — a foreground wait will always be killed by the terminal timeout, and
 **that turn cannot be closed; the user cannot send a single message until rendering finishes** (measured twice: estimated 4 minutes, actually 11 minutes;
 estimated "~10 minutes", right on the threshold; both times the whole session was locked).
 `--wait` means gen.py polls in Python without ever touching the LLM; it does **not** mean you should wait in the foreground.
@@ -151,7 +154,7 @@ estimated "~10 minutes", right on the threshold; both times the whole session wa
 "@@PY@@" "@@VIDGEN@@" r2v "" --ref-video <video> --swap "<person to replace>=<character image>@<start>-<end>" --steps 8 --wait   # character swap: run plan first to get the shot list; one --swap per person
 "@@PY@@" "@@VIDGEN@@" status <job_id>                                  # only when the user asks about progress
 ```
-Rendering is always `background=true` + `notify_on_complete=true`, still with `--wait`; `plan` and
+Rendering is always `background=true` + `notify=true`, still with `--wait`; `plan` and
 `status` are instant, so just run those two in the foreground.
 
 | mode | Purpose | Required | Returns |
@@ -205,12 +208,12 @@ that fills the GPU, the render takes your GPU once you have been quiet for ~45 s
 on a background process then fails mid-way (measured: the failed request was misread as a context
 overflow and the session was compressed from 65 messages to 15). Relay the notice, end the turn.
 
-**Multi-GPU (the notice says the render is on another card)**: submit with `background=true` + `notify_on_complete=true` and `--wait`, relay the notice, and end the turn right away. The render does not touch the LLM, so answer whatever the user asks next as usual; when the completion notification arrives, report the output path. Still never poll `status`. The rules below are for a GPU shared with the LLM.
+**Multi-GPU (the notice says the render is on another card)**: submit with `background=true` + `notify=true` and `--wait`, relay the notice, and end the turn right away. The render does not touch the LLM, so answer whatever the user asks next as usual; when the completion notification arrives, report the output path. Still never poll `status`. The rules below are for a GPU shared with the LLM.
 
 **During rendering you must follow the same rule yourself**:
 - ❌ Do not poll progress with `status` (each poll = one full inference = reloading the weights; measured about 28% slower)
 - ❌ Do not "while you're at it" do something else, do not start chatting with the user
-- ✅ Use `--wait` to let Python do the waiting; if it is really long, `background=true` + `notify_on_complete=true`
+- ✅ Use `--wait` to let Python do the waiting; if it is really long, `background=true` + `notify=true`
 - ✅ Only when the user **asks on their own** about progress, run `gen.py status <job_id>` once, and after checking, repeat the notice above
 
 **After it finishes**: the returned JSON has a `note` field reminding that the next answer will be slower (weights must be reloaded from SSD);

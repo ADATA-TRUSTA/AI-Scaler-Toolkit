@@ -32,7 +32,7 @@ So "asking the LLM to revise the script while rendering" = both sides drag each 
 the script stage uses the LLM, not the GPU; the rendering stage uses the GPU, not the LLM.
 
 **Therefore:**
-- Always submit `produce.py` with the `terminal` tool, using `background=true` + `notify_on_complete=true`.
+- Always submit `produce.py` with the `terminal` tool, using `background=true` + `notify=true`.
   It runs for tens of minutes; waiting in the foreground will certainly be killed by the timeout, and that turn cannot be closed, so the user cannot send even one message.
 - After submitting, **copy vidgen's announcement verbatim** to tell the user rendering is in progress and not to send more prompts meanwhile, then stop.
 - **Do not use `status` / do not tail the log to poll progress** —— every poll is a full inference that re-reads the weights.
@@ -49,7 +49,7 @@ the script stage uses the LLM, not the GPU; the rendering stage uses the GPU, no
 # 2) First check how long it will take and how many images/clips it will make (instant, no rendering)
 "@@PY@@" "@@PRODUCE@@" "@@DRAMA@@/<project name>/drama.json" --dry-run
 
-# 3) Actually render (this line always uses background=true + notify_on_complete=true)
+# 3) Actually render (this line always uses background=true + notify=true)
 "@@PY@@" "@@PRODUCE@@" "@@DRAMA@@/<project name>/drama.json"
 ```
 

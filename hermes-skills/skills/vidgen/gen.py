@@ -580,6 +580,11 @@ def main():
                 if st.get("status") in ("done", "error"):
                     res = st
                     break
+            # One plain line at the end: a caller that watches for a word instead of the exit
+            # (notify=["completed"], ["file"], ["[vidgen]"] -- all seen from Qwen3.6) still hears back.
+            print("[vidgen] job %s completed: %s -- file: %s"
+                  % (job_id, res.get("status"), res.get("file") or res.get("error")),
+                  file=sys.stderr, flush=True)
     else:
         res = video_gen.submit_async(req, force=a.force)   # default: job_id at once
     print(json.dumps(res, ensure_ascii=False, indent=2))

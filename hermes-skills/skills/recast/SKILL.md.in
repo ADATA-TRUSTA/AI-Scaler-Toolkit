@@ -123,7 +123,7 @@ shot that has swaps. In the worst case each shot is re-rolled up to 3 times, so 
 worst 3N minutes".
 
 ```
-terminal(command="<the render command above>", background=true, notify_on_complete=true)
+terminal(command="<the render command above>", background=true, notify=true)
 ```
 
 After submitting, **tell the user rendering is in progress and they should not send new commands**, then

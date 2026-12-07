@@ -773,6 +773,7 @@ def main():
             out["vram"] = "kept loaded (--keep-loaded); run without it, or POST " \
                           "/free, before sizing a video job"
             if llmsleep.is_lent():
+                llmsleep.keep_lent()
                 out["llm"] = ("the local LLM stays asleep/unloaded while the model is "
                               "kept loaded; the next job without --keep-loaded gives it "
                               "back, or run vidgen's `gen.py llm-return`")
@@ -782,14 +783,24 @@ def main():
             llmsleep.give_back(lent)
         print(json.dumps(out, ensure_ascii=False))
     except StillRunning as e:
-        # Not freed: the model is in use by the render that is still going.
-        print(json.dumps({**_still_running(e), **info}, ensure_ascii=False))
+        # Not freed: the model is in use by the render that is still going. A lent
+        # LLM stays lent to it: the guard llmsleep started gives it back once
+        # ComfyUI's queue is empty, unless --keep-loaded keeps it lent.
+        out = {**_still_running(e), **info}
+        if llmsleep.is_lent():
+            if a.keep_loaded:
+                llmsleep.keep_lent()
+            else:
+                out["llm"] = "the local LLM is given back once this render finishes"
+        print(json.dumps(out, ensure_ascii=False))
     except Exception as e:
         # Free on the failure path too: a run that died after the model loaded
         # would otherwise leave the GPU occupied with nothing to show for it.
         if not a.keep_loaded:
             free_models()
             llmsleep.give_back(lent)
+        else:
+            llmsleep.keep_lent()
         print(json.dumps({"status": "error", "error": str(e)}, ensure_ascii=False))
         sys.exit(1)
 

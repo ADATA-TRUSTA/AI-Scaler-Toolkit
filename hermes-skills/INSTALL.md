@@ -428,6 +428,12 @@ The planner counts that LLM's VRAM (read from the per-process GPU counters; AST 
 when it will be unloaded, its RAM as available, and `start_comfy.py` does not reserve it. A lent LLM is
 recorded in `jobs/LLM_LENT.json`. `recast` keeps it lent for a whole run and returns it once at the end.
 
+The record names the process that lent the LLM, and a small guard process, started outside that process's
+tree, waits for it to end. If it ends with the LLM still lent in its name — the agent's terminal timeout
+killed `gen.py` mid-render — the guard lets ComfyUI's queue finish, frees ComfyUI's models and gives the LLM
+back; what it did goes to `logs/llm-guard.log`. A record is also checked against AST before it is trusted:
+one whose LLM AST reports loaded and awake is stale and is removed.
+
 | Setting | Effect |
 |---|---|
 | `VIDGEN_LLM_SLEEP=off` | never lend; hold VRAM back as for any other engine |
@@ -435,6 +441,7 @@ recorded in `jobs/LLM_LENT.json`. `recast` keeps it lent for a whole run and ret
 | `gen.py llm-return` (vidgen) | give a lent LLM back now — after an interrupted run |
 | `VIDGEN_WAKE_VRAM_MARGIN_GB=1.0` | how far above its level while the LLM was away the card may still be when it is given back |
 | `VIDGEN_WAKE_WAIT_S=20` | the longest to wait for that before giving it back anyway |
+| `VIDGEN_LLM_GUARD_WAIT_S=900` | how long the guard waits for ComfyUI's queue to empty after a killed job before giving the LLM back anyway |
 
 While the GPU is lent, **the agent cannot answer anything**: it is asleep or unloaded until the render ends.
 

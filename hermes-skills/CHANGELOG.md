@@ -1,5 +1,13 @@
 # Changelog
 
+## v0.3.1 (2026-12-07)
+
+### Fixes
+
+- **engine:** give a lent LLM back when the job that lent it is killed (f424bf8)
+- **skills:** use terminal's notify=true so a finished render is reported (f9c5b10)
+- **engine:** tell an LLM on the Intel card from one on the NVIDIA render card (d72ec30)
+
 ## v0.3.0 (2026-11-20)
 
 ### Features

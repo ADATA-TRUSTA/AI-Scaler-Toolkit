@@ -424,6 +424,11 @@ planner 會把這顆 LLM 的 VRAM（從每個程序的 GPU 計數器讀取；AST
 算成可用，`start_comfy.py` 也不會替它保留。借出中的 LLM 記錄在 `jobs/LLM_LENT.json`。
 `recast` 整輪只借一次，結束時才還。
 
+記錄裡寫著借出 LLM 的程序；另有一個小的守護程序（開在那個程序的程序樹之外）等它結束。
+如果它結束時 LLM 仍以它的名義借出 —— 例如 agent 的終端機逾時在算圖中途砍掉 `gen.py` ——
+守護程序會等 ComfyUI 的佇列跑完、釋放 ComfyUI 的模型，再把 LLM 還回去；做了什麼記在 `logs/llm-guard.log`。
+記錄在採信前也會先問 AST：AST 回報 LLM 已載入且醒著的記錄是過期的，會被刪掉。
+
 | 設定 | 效果 |
 |---|---|
 | `VIDGEN_LLM_SLEEP=off` | 永不借出；跟其他引擎一樣保留 VRAM |
@@ -431,6 +436,7 @@ planner 會把這顆 LLM 的 VRAM（從每個程序的 GPU 計數器讀取；AST
 | `gen.py llm-return`（vidgen） | 立刻把借出的 LLM 還回去 —— 用在中途被中斷的時候 |
 | `VIDGEN_WAKE_VRAM_MARGIN_GB=1.0` | 歸還時，顯示卡用量最多可以比 LLM 借出期間高出多少 |
 | `VIDGEN_WAKE_WAIT_S=20` | 最多等多久；超過就照樣歸還 |
+| `VIDGEN_LLM_GUARD_WAIT_S=900` | 工作被砍掉後，守護程序最多等 ComfyUI 的佇列多久；超過就照樣歸還 LLM |
 
 借出期間，**agent 什麼都沒辦法回答**：在算圖結束前它是休眠或卸載狀態。
 
