@@ -7,7 +7,8 @@
   "n_ctx": 128000,
   "n_batch": 512,
   "llama_server_extra_args": [
-    "--no-mmap",
+    "--load-mode",
+    "none",
     "--cache-type-k",
     "q8_0",
     "--cache-type-v",

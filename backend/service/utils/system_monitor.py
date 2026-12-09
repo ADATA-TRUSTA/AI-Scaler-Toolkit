@@ -11,6 +11,7 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import threading
 import time
 from pathlib import Path
@@ -234,6 +235,16 @@ def _read_windows_memory_modules() -> list[dict[str, Any]]:
         return []
 
 
+def _add_cuda_memory(own: dict[int, int], peers: dict[int, int] | None) -> dict[int, int]:
+    """Per-GPU sum of this process's torch memory and the job's other processes'."""
+    if not peers:
+        return own
+    merged = dict(own)
+    for index, used in peers.items():
+        merged[index] = merged.get(index, 0) + int(used)
+    return merged
+
+
 class SystemMonitor:
     """Singleton monitor for CPU, GPU, memory, and disk resources."""
 
@@ -292,9 +303,15 @@ class SystemMonitor:
         self._igpu_engine_counter: ctypes.c_void_p | None = None
         self._igpu_shared_counter: ctypes.c_void_p | None = None
         self._igpu_dedicated_counter: ctypes.c_void_p | None = None
+        self._process_dedicated_counter: ctypes.c_void_p | None = None
+        self._process_shared_counter: ctypes.c_void_p | None = None
 
         self._windows_cpu_ram_spec_cache = None
         self._windows_disk_spec_cache = None
+
+        # The service's own cgroup, once the API process opts in at startup; see
+        # enable_service_cgroup. None means "walk the process tree" as before.
+        self._service_cgroup: Path | None = None
 
         self._initialized = True
 
@@ -342,8 +359,15 @@ class SystemMonitor:
         return expanded
 
     def _get_process_tree_pid_candidates(self) -> set[int]:
+        """Return current process-tree PIDs with host-visible namespace aliases (for NVML)."""
+        return self._expand_process_identity_set(self._get_process_tree_pids())
+
+    def _get_process_tree_pids(self) -> set[int]:
         """
-        Return current process-tree PIDs with host-visible namespace aliases.
+        Return current process-tree PIDs as this PID namespace numbers them.
+
+        Anything that reads /proc/<pid> must use these, not the namespace aliases: an
+        alias is another namespace's number and can name an unrelated process here.
 
         Under a distributed launcher this has to reach sideways as well as down.
         ``deepspeed --num_gpus N`` starts every rank as a child of the launcher,
@@ -374,7 +398,448 @@ class SystemMonitor:
                         pids.add(relative.pid)
         except Exception:
             pids.add(os.getpid())
-        return self._expand_process_identity_set(pids)
+        return pids | self._service_cgroup_pids()
+
+    # run_service.sh starts the service in a scope of this name. Only a cgroup named so
+    # is trusted to hold nothing but the service: started from a terminal or a desktop
+    # launcher, the service shares that app's scope with everything else it runs.
+    _SERVICE_SCOPE_PREFIX = "trusta-ast-backend"
+    # Overridable so tests can build a synthetic hierarchy.
+    _CGROUP_ROOT = Path("/sys/fs/cgroup")
+
+    @staticmethod
+    def _parse_cgroup_v2_path(proc_cgroup: str) -> str | None:
+        """The unified-hierarchy path from /proc/<pid>/cgroup, or None on cgroup v1."""
+        for line in proc_cgroup.splitlines():
+            if line.startswith("0::"):
+                return line[3:].strip()
+        return None
+
+    @classmethod
+    def _own_cgroup_path(cls) -> str | None:
+        """This process's cgroup v2 path, relative to the hierarchy root."""
+        try:
+            with open("/proc/self/cgroup", encoding="utf-8") as f:
+                return cls._parse_cgroup_v2_path(f.read())
+        except OSError:
+            return None
+
+    def enable_service_cgroup(self) -> Path | None:
+        """
+        Count every process in the service's own scope as part of the service.
+
+        The process tree loses a process whose parent exits first: the kernel reparents
+        it to init, and it drops out of children() while it still holds GPU memory and
+        DRAM. A cgroup keeps it, whoever its parent is.
+
+        Called once by the API process. Not automatic, because every process the service
+        starts inherits the same cgroup: a training job's resource log reports its own
+        tree, and widening it there would charge the whole service to the job.
+        """
+        self._service_cgroup = None
+        if not sys.platform.startswith("linux"):
+            return None
+        relative = self._own_cgroup_path()
+        if not relative:
+            return None
+        name = relative.rstrip("/").rsplit("/", 1)[-1]
+        if not (name.startswith(self._SERVICE_SCOPE_PREFIX) and name.endswith(".scope")):
+            return None
+        path = self._CGROUP_ROOT / relative.lstrip("/")
+        if (path / "cgroup.procs").is_file():
+            self._service_cgroup = path
+        return self._service_cgroup
+
+    @property
+    def service_cgroup(self) -> Path | None:
+        """The service's own cgroup, or None when the process tree is used instead."""
+        return self._service_cgroup
+
+    def _service_cgroup_pids(self) -> set[int]:
+        """Every PID in the service's cgroup and any cgroup below it; empty if not enabled."""
+        root = self._service_cgroup
+        if root is None:
+            return set()
+        pids: set[int] = set()
+        for procs_file in root.glob("**/cgroup.procs"):  # "**" includes root itself
+            try:
+                pids.update(int(line) for line in procs_file.read_text().split())
+            except (OSError, ValueError):
+                continue
+        return pids
+
+    def get_service_cgroup_memory(self) -> dict[str, int] | None:
+        """
+        memory.current and the anon/file/shmem split of the service's cgroup, in bytes.
+
+        Unlike the PSS sum this includes page cache the service caused, such as a model
+        read with plain reads rather than mmap. Reported beside PSS, not instead of it:
+        page cache is reclaimable, and as the headline figure it would read as a leak.
+        """
+        root = self._service_cgroup
+        if root is None:
+            return None
+        try:
+            stats = {"current": int((root / "memory.current").read_text().strip())}
+            for line in (root / "memory.stat").read_text().splitlines():
+                key, _, value = line.partition(" ")
+                if key in ("anon", "file", "shmem"):
+                    stats[key] = int(value)
+        except (OSError, ValueError):
+            return None
+        return stats
+
+    @staticmethod
+    def _parse_smaps_rollup_pss_bytes(rollup_content: str) -> int | None:
+        """Return the ``Pss:`` line of /proc/<pid>/smaps_rollup in bytes, or None if absent."""
+        for line in rollup_content.splitlines():
+            if not line.startswith("Pss:"):
+                continue
+            parts = line.split()
+            try:
+                return int(parts[1]) * 1024  # the kernel reports kB
+            except (IndexError, ValueError):
+                return None
+        return None
+
+    def _get_process_tree_memory_bytes(self) -> int:
+        """
+        DRAM held by this process and its descendants, in bytes.
+
+        With the service's cgroup enabled, also every process in it that the tree lost
+        to reparenting.
+
+        Summed as PSS, not RSS. The tree shares a lot of memory: vLLM's workers map the
+        same CUDA libraries, llama-server and Strata map the same GGUF, and pinned
+        buffers live in shmem. RSS counts every shared page once per process that maps
+        it, so the sum overstated the tree, by more the more processes it had. PSS splits
+        each shared page between its mappers, so the per-process figures add up.
+
+        Falls back to RSS for a process whose smaps_rollup cannot be read: Windows,
+        kernels before 4.14, or a PID that changed owner.
+        """
+        import psutil
+
+        root = psutil.Process()
+        try:
+            procs = [root, *root.children(recursive=True)]
+        except psutil.Error:
+            procs = [root]
+        known = {proc.pid for proc in procs}
+        for pid in self._service_cgroup_pids() - known:
+            try:
+                procs.append(psutil.Process(pid))
+            except psutil.Error:
+                continue
+
+        total = 0
+        for proc in procs:
+            pss = None
+            if os.name == "posix":
+                try:
+                    with open(f"/proc/{proc.pid}/smaps_rollup", encoding="utf-8") as rollup:
+                        pss = self._parse_smaps_rollup_pss_bytes(rollup.read())
+                except OSError:
+                    pss = None
+            if pss is not None:
+                total += pss
+                continue
+            try:
+                total += proc.memory_info().rss
+            except psutil.Error:  # exited between listing and reading
+                pass
+        return total
+
+    # A DRM memory region that is the card's own memory: xe's vram0, i915's local0.
+    # stolen-local0 is carved out of it for the display, not something a client holds.
+    _DRM_VRAM_REGION = re.compile(r"^(vram|local)\d*$")
+    _DRM_UNITS = {"": 1, "KiB": 1024, "MiB": 1024**2, "GiB": 1024**3}
+
+    @classmethod
+    def _parse_drm_fdinfo(cls, content: str) -> dict[str, Any] | None:
+        """
+        Parse one /proc/<pid>/fdinfo/<fd> of a DRM file (Documentation/gpu/drm-usage-stats).
+
+        None for a non-DRM fd. Otherwise the client's identity and its per-region bytes
+        under "resident", "memory" (amdgpu's deprecated alias of resident) and "total".
+        """
+        fields: dict[str, str] = {}
+        for line in content.splitlines():
+            key, sep, value = line.partition(":")
+            if sep:
+                fields[key.strip()] = value.strip()
+        if "drm-driver" not in fields:
+            return None
+
+        regions: dict[str, dict[str, int]] = {"resident": {}, "memory": {}, "total": {}}
+        for key, value in fields.items():
+            for kind, by_region in regions.items():
+                prefix = f"drm-{kind}-"
+                if not key.startswith(prefix):
+                    continue
+                number, _, unit = value.partition(" ")
+                try:
+                    by_region[key[len(prefix) :]] = int(number) * cls._DRM_UNITS[unit.strip()]
+                except (KeyError, ValueError):
+                    pass
+        return {
+            "driver": fields["drm-driver"],
+            "pdev": fields.get("drm-pdev", "").lower(),
+            "client_id": fields.get("drm-client-id"),
+            **regions,
+        }
+
+    @classmethod
+    def _drm_client_used_bytes(cls, client: dict[str, Any]) -> int | None:
+        """
+        GPU memory one DRM client holds, or None when its driver publishes no memory stats.
+
+        Resident, not total: total counts buffers that were requested but never backed.
+        On a card with its own memory only that memory counts, matching what NVML reports
+        for NVIDIA. On an iGPU every region is system RAM the GPU holds, so all of them
+        count; a buffer sits in one region at a time, so the sum does not double count.
+        """
+        by_region = client["resident"] or client["memory"] or client["total"]
+        if not by_region:
+            return None
+        vram = {r: b for r, b in by_region.items() if cls._DRM_VRAM_REGION.match(r)}
+        all_regions = {*client["resident"], *client["memory"], *client["total"]}
+        if any(cls._DRM_VRAM_REGION.match(r) for r in all_regions):
+            return sum(vram.values())
+        return sum(by_region.values())
+
+    def _get_linux_process_drm_memory_by_pdev(self, pids: set[int]) -> dict[str, int | None]:
+        """
+        GPU memory the given processes hold through DRM, per PCI device, in bytes.
+
+        A device maps to None when the tree has it open but the kernel publishes no
+        memory stats for it (a driver or kernel too old to publish them), so the caller can report
+        "unknown" instead of zero. Clients are counted once: a dup'd or inherited fd
+        carries the same drm-client-id as the one it came from.
+        """
+        fdinfos: list[str] = []
+        for pid in pids:
+            fd_dir = Path(f"/proc/{pid}/fd")
+            try:
+                fds = list(fd_dir.iterdir())
+            except OSError:
+                continue
+            for fd in fds:
+                try:
+                    # Filter by link first: a vLLM worker holds hundreds of sockets
+                    # and pipes, and only /dev/dri fds carry DRM stats.
+                    if not os.readlink(fd).startswith("/dev/dri/"):
+                        continue
+                    fdinfos.append(Path(f"/proc/{pid}/fdinfo/{fd.name}").read_text())
+                except OSError:
+                    continue  # closed between listing and reading
+        return self._sum_drm_fdinfos(fdinfos)
+
+    @classmethod
+    def _sum_drm_fdinfos(cls, fdinfos: list[str]) -> dict[str, int | None]:
+        """Per-PCI-device sum of DRM fdinfo contents, each client counted once."""
+        usage: dict[str, int | None] = {}
+        seen_clients: set[tuple[str, str, str]] = set()
+        for content in fdinfos:
+            client = cls._parse_drm_fdinfo(content)
+            if client is None:
+                continue
+            if client["client_id"] is not None:
+                key = (client["driver"], client["pdev"], client["client_id"])
+                if key in seen_clients:
+                    continue
+                seen_clients.add(key)
+            used = cls._drm_client_used_bytes(client)
+            if used is None:
+                usage.setdefault(client["pdev"], None)
+            else:
+                usage[client["pdev"]] = (usage.get(client["pdev"]) or 0) + used
+        return usage
+
+    _DRM_VENDORS = {"0x8086": "intel", "0x1002": "amd"}  # NVIDIA comes from NVML
+
+    def _linux_drm_adapters(self) -> list[dict[str, Any]]:
+        """
+        Intel and AMD display adapters in DRM sysfs, in card order.
+
+        For listing a card no torch build here can see. The name comes from lspci when it is
+        installed (sysfs has only PCI ids); otherwise the vendor and PCI address stand in.
+        """
+        adapters: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for card in sorted(self._DRM_ROOT.glob("card[0-9]*")):
+            if "-" in card.name:  # connectors (card1-DP-1) share the card's device
+                continue
+            device = card / "device"
+            try:
+                vendor = self._DRM_VENDORS.get((device / "vendor").read_text().strip().lower())
+                pdev = device.resolve().name.lower()
+            except OSError:
+                continue
+            if vendor is None or pdev in seen:
+                continue
+            seen.add(pdev)
+            adapters.append(
+                {
+                    "pdev": pdev,
+                    "vendor": vendor,
+                    "name": self._lspci_name(pdev) or f"{vendor.capitalize()} GPU ({pdev})",
+                    "total_bytes": self._linux_card_vram_bytes(device),
+                }
+            )
+        return adapters
+
+    @staticmethod
+    def _lspci_name(pdev: str) -> str | None:
+        """The vendor and device name lspci gives a PCI address, or None without lspci."""
+        try:
+            out = subprocess.check_output(
+                ["lspci", "-mm", "-s", pdev], text=True, timeout=_PROBE_TIMEOUT_SEC
+            )
+        except (OSError, subprocess.SubprocessError):
+            return None
+        # 03:00.0 "VGA compatible controller" "Intel Corporation" "Battlemage G21 [Arc B580]" ...
+        fields = re.findall(r'"([^"]*)"', out)
+        if len(fields) < 3 or not fields[2]:
+            return None
+        return f"{fields[1]} {fields[2]}".strip()
+
+    def _match_linux_xpu_pdev(self, is_integrated: bool) -> str | None:
+        """
+        PCI address of the Intel card behind one torch.xpu device, or None if ambiguous.
+
+        torch.xpu does not report a PCI address, so it is matched by elimination: the
+        only Intel card, or else the only one whose kind (integrated or not) agrees.
+        Two cards of the same kind cannot be told apart, and guessing would attribute
+        one card's usage to the other.
+        """
+        cards: list[tuple[str, int]] = []
+        for card in sorted(self._DRM_ROOT.glob("card[0-9]*")):
+            device = card / "device"
+            try:
+                if (device / "vendor").read_text().strip().lower() != "0x8086":
+                    continue
+                cards.append((device.resolve().name.lower(), self._linux_card_vram_bytes(device)))
+            except OSError:
+                continue
+        if len(cards) == 1:
+            return cards[0][0]
+        same_kind = [pdev for pdev, vram in cards if (vram == 0) == is_integrated]
+        return same_kind[0] if len(same_kind) == 1 else None
+
+    @staticmethod
+    def _parse_windows_process_gpu_memory(
+        dedicated_rows: list[tuple[str, float]],
+        shared_rows: list[tuple[str, float]],
+        pids: set[int],
+    ) -> dict[str, dict[str, int]]:
+        """
+        Sum the "GPU Process Memory" PDH rows of the given processes, per adapter LUID.
+
+        Instance names look like ``pid_1234_luid_0x00000000_0x0000d1f5_phys_0``.
+        """
+        by_luid: dict[str, dict[str, int]] = {}
+        pattern = re.compile(r"pid_(\d+)_(luid_0x[0-9a-fA-F]+_0x[0-9a-fA-F]+)")
+        for kind, rows in (("dedicated", dedicated_rows), ("shared", shared_rows)):
+            for name, value in rows:
+                m = pattern.search(name)
+                if m is None or int(m.group(1)) not in pids:
+                    continue
+                record = by_luid.setdefault(m.group(2).lower(), {"dedicated": 0, "shared": 0})
+                record[kind] += int(max(0.0, value))
+        return by_luid
+
+    def _get_windows_process_gpu_memory_by_luid(
+        self, pids: set[int]
+    ) -> dict[str, dict[str, int]] | None:
+        """
+        Per-adapter dedicated/shared GPU memory of the given processes (Task Manager's source).
+
+        None when PDH cannot provide the counters, as distinct from {} for "nothing held".
+        """
+        if os.name != "nt" or not self._init_windows_igpu_usage_monitor():
+            return None
+        if self._process_dedicated_counter is None and self._process_shared_counter is None:
+            return None
+        try:
+            self._igpu_pdh.PdhCollectQueryData(self._igpu_query)
+        except Exception:
+            return None
+        return self._parse_windows_process_gpu_memory(
+            self._read_pdh_counter_array(self._process_dedicated_counter),
+            self._read_pdh_counter_array(self._process_shared_counter),
+            pids,
+        )
+
+    @staticmethod
+    def _windows_adapter_luid(
+        adapters: list[dict[str, Any]], name: str, vendor_id: int
+    ) -> str | None:
+        """LUID of the one DXGI adapter with this vendor and name; None if absent or ambiguous."""
+        needle = str(name).strip().lower()
+        matches = [
+            a
+            for a in adapters
+            if int(a.get("vendor_id", 0) or 0) == vendor_id
+            and str(a.get("name", "")).strip().lower() == needle
+        ]
+        if len(matches) != 1:
+            return None  # two identical cards cannot be told apart by name
+        luid = str(matches[0].get("luid", "")).lower()
+        return luid if luid.startswith("luid_") else None
+
+    def _nvidia_tree_used_bytes(
+        self,
+        nvml_bytes: int,
+        nvml_unknown: bool,
+        name: str,
+        windows_dxgi_adapters: list[dict[str, Any]],
+        windows_process_gpu: dict[str, dict[str, int]] | None,
+    ) -> int | None:
+        """
+        This service tree's memory on one NVIDIA card, or None when it cannot be known.
+
+        Under WDDM -- every GeForce on Windows -- the driver gives NVML no per-process
+        memory: pynvml reports None and nvidia-smi "[N/A]". Summing those used to fail and
+        land on 0, which read as an idle card. Task Manager's PDH counters do have it, per
+        adapter LUID, so on Windows they answer for a card that is a DXGI adapter. A TCC
+        card is not one, and there NVML's own per-process figure is the answer.
+        """
+        if os.name == "nt":
+            luid = self._windows_adapter_luid(windows_dxgi_adapters, name, 0x10DE)
+            if luid is not None:
+                used = self._process_gpu_used_bytes(False, None, windows_process_gpu, luid)
+                if used is not None:
+                    return used
+        return None if nvml_unknown else nvml_bytes
+
+    def _process_gpu_used_bytes(
+        self,
+        is_integrated: bool,
+        linux_usage: dict[str, int | None] | None,
+        windows_usage: dict[str, dict[str, int]] | None,
+        windows_luid: str | None = None,
+    ) -> int | None:
+        """
+        This service tree's memory on one Intel XPU or Windows adapter, or None if unknowable.
+
+        Zero is a real answer (the tree has nothing on the card); None means the OS
+        could not say, and the caller must not print it as zero.
+        """
+        if os.name == "nt":
+            if windows_usage is None or windows_luid is None:
+                return None
+            record = windows_usage.get(windows_luid, {"dedicated": 0, "shared": 0})
+            # Same rule as Linux: on a discrete card only its own memory counts.
+            if is_integrated:
+                return record["dedicated"] + record["shared"]
+            return record["dedicated"]
+        if linux_usage is None:
+            return None
+        pdev = self._match_linux_xpu_pdev(is_integrated)
+        if pdev is None:
+            return None
+        return linux_usage.get(pdev, 0)
 
     @staticmethod
     def _get_visible_gpu_tokens() -> list[str]:
@@ -459,6 +924,27 @@ class SystemMonitor:
 
         return memory_by_index
 
+    def get_own_cuda_memory_by_gpu(self) -> dict[int, int]:
+        """
+        This process's torch CUDA memory per physical GPU index, in bytes.
+
+        What a non-sampling training rank reports for ``get_gpu_resource(peer_cuda_memory=)``.
+        Empty when torch has no CUDA. The figure is the allocator's reserved memory, so it
+        leaves out the CUDA context (about 0.5 GB per card), like the existing fallback.
+        """
+        uuids: dict[int, str] = {}
+        try:
+            import pynvml  # type: ignore
+
+            pynvml.nvmlInit()
+            try:
+                uuids = self._get_nvml_gpu_uuid_map(pynvml, pynvml.nvmlDeviceGetCount())
+            finally:
+                pynvml.nvmlShutdown()
+        except Exception:
+            pass
+        return self._get_torch_cuda_process_memory_map(uuids)
+
     @staticmethod
     def _get_nvml_gpu_uuid_map(pynvml_module: Any, count: int) -> dict[int, str]:  # noqa: ANN401 - pynvml module handle, duck-typed
         """Return physical GPU index to UUID map from NVML."""
@@ -520,6 +1006,9 @@ class SystemMonitor:
             engine_counter = _add_counter(r"\GPU Engine(*)\Utilization Percentage")
             shared_counter = _add_counter(r"\GPU Adapter Memory(*)\Shared Usage")
             dedicated_counter = _add_counter(r"\GPU Adapter Memory(*)\Dedicated Usage")
+            # Per process, for scope=process; instances are pid_<PID>_luid_<LUID>_phys_<N>.
+            process_dedicated_counter = _add_counter(r"\GPU Process Memory(*)\Dedicated Usage")
+            process_shared_counter = _add_counter(r"\GPU Process Memory(*)\Shared Usage")
 
             if engine_counter is None and shared_counter is None and dedicated_counter is None:
                 try:
@@ -538,6 +1027,8 @@ class SystemMonitor:
             self._igpu_engine_counter = engine_counter
             self._igpu_shared_counter = shared_counter
             self._igpu_dedicated_counter = dedicated_counter
+            self._process_dedicated_counter = process_dedicated_counter
+            self._process_shared_counter = process_shared_counter
             return True
         except Exception:
             return False
@@ -1043,6 +1534,8 @@ class SystemMonitor:
             self._igpu_engine_counter = None
             self._igpu_shared_counter = None
             self._igpu_dedicated_counter = None
+            self._process_dedicated_counter = None
+            self._process_shared_counter = None
             self._igpu_pdh = None
 
     def __del__(self) -> None:
@@ -1349,31 +1842,31 @@ class SystemMonitor:
                     else None,
                 }
 
-                # Service RSS (Main + Children) is only a breakdown reference, no longer the primary DRAM used metric.
+                # The service tree (main + children) is only a breakdown reference unless
+                # force_by_process asks for it as the primary DRAM used metric.
                 try:
-                    proc = psutil.Process()
-                    rss = proc.memory_info().rss
-                    for child in proc.children(recursive=True):
-                        try:
-                            rss += child.memory_info().rss
-                        except Exception:
-                            pass
-                    rss_gb = round(rss / 1024**3, 2)
+                    tree_gb = round(self._get_process_tree_memory_bytes() / 1024**3, 2)
                     if memory_data.get("used_gb") is not None:
                         memory_data["other_used_gb"] = round(
-                            max(0.0, memory_data["used_gb"] - rss_gb), 2
+                            max(0.0, memory_data["used_gb"] - tree_gb), 2
                         )
                     else:
                         memory_data["other_used_gb"] = None
 
                     if force_by_process:
-                        memory_data["used_gb"] = rss_gb
-                        memory_data["system_used_gb"] = rss_gb
+                        cgroup_memory = self.get_service_cgroup_memory()
+                        if cgroup_memory is not None:
+                            memory_data["app_cgroup_gb"] = _bytes_to_gb(cgroup_memory["current"])
+                            for key in ("anon", "file", "shmem"):
+                                if key in cgroup_memory:
+                                    memory_data[f"app_{key}_gb"] = _bytes_to_gb(cgroup_memory[key])
+                        memory_data["used_gb"] = tree_gb
+                        memory_data["system_used_gb"] = tree_gb
                         memory_data["free_gb"] = round(
-                            max(0.0, memory_data["total_gb"] - rss_gb), 2
+                            max(0.0, memory_data["total_gb"] - tree_gb), 2
                         )
                         memory_data["percent"] = (
-                            round((rss_gb / memory_data["total_gb"]) * 100, 2)
+                            round((tree_gb / memory_data["total_gb"]) * 100, 2)
                             if memory_data["total_gb"]
                             else None
                         )
@@ -1396,8 +1889,22 @@ class SystemMonitor:
             dram=mem_info,
         )
 
-    def get_gpu_resource(self, mode: str, force_by_process: bool = False) -> GPUResource:
-        """Get the GPU list (Spec and Usage unified)."""
+    def get_gpu_resource(
+        self,
+        mode: str,
+        force_by_process: bool = False,
+        peer_cuda_memory: dict[int, int] | None = None,
+    ) -> GPUResource:
+        """
+        Get the GPU list (Spec and Usage unified).
+
+        ``peer_cuda_memory`` (physical GPU index -> bytes) is the torch allocator figure of
+        processes outside this process tree that belong to the same job: the other ranks of a
+        multi-GPU training run. It only fills the same fallback as this process's own torch
+        figure, i.e. a card where per-process NVML found none of our PIDs. In a container
+        NVML reports host PIDs, so it never matches and rank 0, the only rank that samples,
+        used to report every other rank's card as 0 GB (F-0153).
+        """
         gpus = []
         seen_gpu_names = set()
 
@@ -1424,8 +1931,22 @@ class SystemMonitor:
         # Find process-tree PIDs
         pid_candidates = set()
         torch_pid_memory = {}
+        # The tree's memory on adapters NVML does not cover; None where the OS cannot say.
+        linux_process_drm: dict[str, int | None] | None = None
+        windows_process_gpu: dict[str, dict[str, int]] | None = None
         if force_by_process:
-            pid_candidates = self._get_process_tree_pid_candidates()
+            tree_pids = self._get_process_tree_pids()
+            pid_candidates = self._expand_process_identity_set(tree_pids)
+            if mode == "usage":
+                try:
+                    if os.name == "nt":
+                        windows_process_gpu = self._get_windows_process_gpu_memory_by_luid(
+                            tree_pids
+                        )
+                    else:
+                        linux_process_drm = self._get_linux_process_drm_memory_by_pdev(tree_pids)
+                except Exception:
+                    pass
 
         # Try NVML
         try:
@@ -1435,7 +1956,9 @@ class SystemMonitor:
             count = pynvml.nvmlDeviceGetCount()
             if force_by_process:
                 physical_gpu_uuids = self._get_nvml_gpu_uuid_map(pynvml, count)
-                torch_pid_memory = self._get_torch_cuda_process_memory_map(physical_gpu_uuids)
+                torch_pid_memory = _add_cuda_memory(
+                    self._get_torch_cuda_process_memory_map(physical_gpu_uuids), peer_cuda_memory
+                )
             for i in range(count):
                 h = pynvml.nvmlDeviceGetHandleByIndex(i)
                 name_bytes = pynvml.nvmlDeviceGetName(h)
@@ -1465,27 +1988,37 @@ class SystemMonitor:
                 percent = None
                 if mode == "usage":
                     if force_by_process:
-                        pid_gpu_mem = {}
-                        try:
-                            for p in pynvml.nvmlDeviceGetComputeRunningProcesses(h):
-                                if p.pid in pid_candidates:
-                                    pid_gpu_mem[p.pid] = p.usedGpuMemory
-                        except Exception:
-                            pass
-                        try:
-                            for p in pynvml.nvmlDeviceGetGraphicsRunningProcesses(h):
-                                if p.pid in pid_candidates:
+                        pid_gpu_mem: dict[int, int] = {}
+                        nvml_unknown = False  # one of ours is listed without a figure (WDDM)
+                        for list_procs in (
+                            pynvml.nvmlDeviceGetComputeRunningProcesses,
+                            pynvml.nvmlDeviceGetGraphicsRunningProcesses,
+                        ):
+                            try:
+                                for p in list_procs(h):
+                                    if p.pid not in pid_candidates:
+                                        continue
+                                    if p.usedGpuMemory is None:
+                                        nvml_unknown = True
+                                        continue
                                     pid_gpu_mem[p.pid] = max(
-                                        pid_gpu_mem.get(p.pid, 0), p.usedGpuMemory
+                                        pid_gpu_mem.get(p.pid, 0), int(p.usedGpuMemory)
                                     )
-                        except Exception:
-                            pass
-                        used_bytes = sum(pid_gpu_mem.values())
-                        if used_bytes <= 0:
+                            except Exception:
+                                pass
+                        used_bytes = self._nvidia_tree_used_bytes(
+                            sum(pid_gpu_mem.values()),
+                            nvml_unknown,
+                            name,
+                            windows_dxgi_adapters,
+                            windows_process_gpu,
+                        )
+                        if used_bytes is not None and used_bytes <= 0:
                             used_bytes = int(torch_pid_memory.get(i, 0) or 0)
-                        used_gb = _bytes_to_gb(used_bytes)
-                        free_gb = round(max(0.0, total_gb - used_gb), 2)
-                        percent = round((used_bytes / mem_total) * 100, 1) if mem_total else 0.0
+                        if used_bytes is not None:
+                            used_gb = _bytes_to_gb(used_bytes)
+                            free_gb = round(max(0.0, total_gb - used_gb), 2)
+                            percent = round((used_bytes / mem_total) * 100, 1) if mem_total else 0.0
                     else:
                         used_gb = _bytes_to_gb(mem_used)
                         free_gb = _bytes_to_gb(mem_free)
@@ -1503,6 +2036,8 @@ class SystemMonitor:
                         temperature=temp,
                         vendor="nvidia",
                         is_integrated=False,
+                        backend="cuda",
+                        backend_index=i,
                     )
                 )
                 seen_gpu_names.add(str(name).strip().lower())
@@ -1521,9 +2056,13 @@ class SystemMonitor:
 
                 # Fetch nvidia-smi process list if force_by_process is True
                 pid_gpu_mem_by_idx = {}
+                unknown_idx: set[int] = set()  # ours listed as "[N/A]" (WDDM)
                 if mode == "usage" and force_by_process:
                     physical_gpu_uuids = self._get_nvidia_smi_gpu_uuid_map()
-                    torch_pid_memory = self._get_torch_cuda_process_memory_map(physical_gpu_uuids)
+                    torch_pid_memory = _add_cuda_memory(
+                        self._get_torch_cuda_process_memory_map(physical_gpu_uuids),
+                        peer_cuda_memory,
+                    )
                     try:
                         p_cmd = [
                             "nvidia-smi",
@@ -1539,13 +2078,18 @@ class SystemMonitor:
                             p_parts = [pp.strip() for pp in p_line.split(",")]
                             if len(p_parts) >= 3:
                                 p_pid = int(p_parts[0])
-                                p_mem = float(p_parts[1])  # in MB
                                 p_uuid = p_parts[2]
-                                if p_pid in pid_candidates:
-                                    gpu_idx = uuid_to_idx.get(p_uuid, 0)
-                                    pid_gpu_mem_by_idx[gpu_idx] = (
-                                        pid_gpu_mem_by_idx.get(gpu_idx, 0.0) + p_mem
-                                    )
+                                if p_pid not in pid_candidates:
+                                    continue
+                                gpu_idx = uuid_to_idx.get(p_uuid, 0)
+                                try:
+                                    p_mem = float(p_parts[1])  # in MB
+                                except ValueError:
+                                    unknown_idx.add(gpu_idx)
+                                    continue
+                                pid_gpu_mem_by_idx[gpu_idx] = (
+                                    pid_gpu_mem_by_idx.get(gpu_idx, 0.0) + p_mem
+                                )
                     except Exception:
                         pass
 
@@ -1555,17 +2099,25 @@ class SystemMonitor:
                         name = parts[0]
                         total = float(parts[1]) / 1024
                         used, temp_val, gpu_util = None, None, None
+                        free, percent = None, None
                         if mode == "usage" and len(parts) >= 3:
                             if force_by_process:
-                                used_mb = pid_gpu_mem_by_idx.get(idx, 0.0)
-                                if used_mb <= 0:
-                                    used_mb = (torch_pid_memory.get(idx, 0) or 0) / (1024**2)
-                                used = used_mb / 1024
+                                tree_bytes = self._nvidia_tree_used_bytes(
+                                    int(pid_gpu_mem_by_idx.get(idx, 0.0) * 1024**2),
+                                    idx in unknown_idx,
+                                    name,
+                                    windows_dxgi_adapters,
+                                    windows_process_gpu,
+                                )
+                                if tree_bytes is not None and tree_bytes <= 0:
+                                    tree_bytes = int(torch_pid_memory.get(idx, 0) or 0)
+                                used = tree_bytes / 1024**3 if tree_bytes is not None else None
                             else:
                                 used = float(parts[2]) / 1024
 
-                            free = max(0.0, total - used)
-                            percent = round(used / total * 100, 1) if total else 0.0
+                            if used is not None:
+                                free = max(0.0, total - used)
+                                percent = round(used / total * 100, 1) if total else 0.0
 
                             if len(parts) >= 4:
                                 try:
@@ -1589,6 +2141,8 @@ class SystemMonitor:
                                 temperature=temp_val,
                                 vendor="nvidia",
                                 is_integrated=False,
+                                backend="cuda",
+                                backend_index=idx,
                             )
                         )
                         seen_gpu_names.add(str(name).strip().lower())
@@ -1678,6 +2232,7 @@ class SystemMonitor:
                             free_bytes = max(0, int(total_bytes) - int(safe_used))
 
                     intel_gpu_util = None
+                    xpu_luid = None
                     if mode == "usage" and os.name == "nt" and "intel" in str(name).lower():
                         intel_gpu_util = windows_igpu_util
 
@@ -1693,6 +2248,10 @@ class SystemMonitor:
                             ),
                             None,
                         )
+                        if _intel_adapter is not None:
+                            xpu_luid = self._normalize_windows_luid(
+                                cast(int, _intel_adapter.get("raw_luid"))
+                            )
                         dxgi_used_bytes = (
                             self._get_windows_video_memory_usage_bytes(
                                 cast(int, _intel_adapter.get("raw_luid"))
@@ -1726,6 +2285,18 @@ class SystemMonitor:
                                 percent = round((safe_used / total_bytes) * 100, 1)
                                 free_bytes = max(0, int(total_bytes) - safe_used)
 
+                    xpu_integrated = self._adapter_is_integrated(name, total_bytes)
+                    if mode == "usage" and force_by_process:
+                        # Everything above measured the whole device; replace it.
+                        used_bytes = self._process_gpu_used_bytes(
+                            xpu_integrated, linux_process_drm, windows_process_gpu, xpu_luid
+                        )
+                        free_bytes, percent = None, None
+                        if used_bytes is not None and total_bytes:
+                            safe_used = min(int(used_bytes), int(total_bytes))
+                            free_bytes = max(0, int(total_bytes) - safe_used)
+                            percent = round((safe_used / total_bytes) * 100, 1)
+
                     gpus.append(
                         GPUInfo(
                             # Not the xpu loop index: NVML has already emitted its
@@ -1744,12 +2315,35 @@ class SystemMonitor:
                             gpu_util=intel_gpu_util if mode == "usage" else None,
                             temperature=None,
                             vendor="intel" if "intel" in str(name).lower() else "unknown",
-                            is_integrated=self._adapter_is_integrated(name, total_bytes),
+                            is_integrated=xpu_integrated,
+                            backend="xpu",
+                            backend_index=i,
                         )
                     )
                     seen_gpu_names.add(str(name).strip().lower())
         except Exception:
             pass
+
+        # Linux, no torch.xpu (a CUDA install, or none): an Intel or AMD card is still a card
+        # llama.cpp's Vulkan build can run on, and a machine set up for one vendor may hold the
+        # other (an RTX beside an Arc). Without this it was simply missing from the list, so
+        # nothing could name it. Read from DRM sysfs, as DXGI fills the same gap on Windows.
+        if os.name != "nt" and not any(g.backend == "xpu" for g in gpus):
+            try:
+                for adapter in self._linux_drm_adapters():
+                    total_bytes = adapter["total_bytes"]
+                    gpus.append(
+                        GPUInfo(
+                            index=len(gpus),
+                            name=adapter["name"],
+                            total_gb=_bytes_to_gb(total_bytes) if total_bytes else 0.0,
+                            vendor=adapter["vendor"],
+                            # No local memory published: an iGPU, as _linux_card_vram_bytes says
+                            is_integrated=total_bytes == 0,
+                        )
+                    )
+            except Exception:
+                pass
 
         if os.name == "nt":
             try:
@@ -1800,6 +2394,15 @@ class SystemMonitor:
                             gpu_util = round(float(util_val), 2)
 
                     _vendor, _integrated = self._describe_dxgi_adapter(adapter)
+                    if mode == "usage" and force_by_process:
+                        used_bytes = self._process_gpu_used_bytes(
+                            _integrated, None, windows_process_gpu, luid
+                        )
+                        free_bytes, percent = None, None
+                        if used_bytes is not None and total_bytes > 0:
+                            safe_used = min(used_bytes, total_bytes)
+                            free_bytes = max(0, total_bytes - safe_used)
+                            percent = round((safe_used / total_bytes) * 100, 1)
                     gpus.append(
                         GPUInfo(
                             index=next_index,

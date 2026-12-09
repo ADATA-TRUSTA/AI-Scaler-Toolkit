@@ -11,9 +11,11 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictInt,
     field_validator,
     model_validator,
 )
+from pydantic_core import PydanticCustomError
 
 from .server_args import (
     LLAMA_SERVER_RESERVED_FLAGS,
@@ -105,6 +107,18 @@ class InferenceSharedFields(BaseModel):
             "{'': 0, 'cpu': 'cpu'}, 'balanced_low_0'"
         ),
     )
+    gpu_indexes: list[int] | None = Field(
+        default=None,
+        description=(
+            "GPUs the load may use, by the index GET /system/resources gives them "
+            "(gpus[].index), for every engine. Omitted: the engine chooses, as before. "
+            "An empty list is refused (400). Order does not matter. transformers and vLLM "
+            "take GPUs of one vendor (their torch build's); vLLM sets --tensor-parallel-size "
+            "to the count when not given; llama_server maps them to its --device ids and may "
+            "mix vendors; Strata takes one. With it set, GPU numbers in max_memory and "
+            "device_map are /system/resources indexes too"
+        ),
+    )
     model_total_memory: str | None = Field(
         default=None, description="Total memory the model needs, e.g. '15GB'"
     )
@@ -129,7 +143,7 @@ class InferenceSharedFields(BaseModel):
     n_batch: int | None = Field(default=None, description="[llama_server] Batch size")
     llama_server_extra_args: list[str] | None = Field(
         default=None,
-        description="[llama_server] Extra launch arguments, e.g. ['--mlock', '--no-mmap']",
+        description="[llama_server] Extra launch arguments, e.g. ['--load-mode', 'none', '-ctk', 'q8_0']",
     )
 
     # Shared vLLM fields
@@ -1157,6 +1171,48 @@ class OpenAIChatCompletionRequest(BaseModel):
     tool_choice: str | dict[str, Any] | None = Field(
         default=None, description="OpenAI tool_choice setting"
     )
+    # Strata prompt-cache hints. Sent where strata_tune goes (Strata, and llama-server, which
+    # may front an external Strata); vLLM and the worker engines never see them.
+    strata_checkpoint: bool | None = Field(
+        default=None,
+        description=(
+            "Strata only. false marks a one-shot call (a classifier, a judge) that no later "
+            "request extends: Strata keeps no conversation checkpoint for it, so it does not "
+            "replace the one the next turn of the conversation needs"
+        ),
+    )
+    strata_prefix: dict[str, StrictInt] | None = Field(
+        default=None,
+        description=(
+            'Strata only. Where a shared prefix ends: {"messages": K}, {"message": I, '
+            '"chars": N} or {"tokens": N}. Strata pins its checkpoint there. Dropped (and '
+            "logged) when the messages AST sends differ from the request's up to that point"
+        ),
+    )
+
+    @field_validator("strata_prefix")
+    @classmethod
+    def _check_strata_prefix(cls, v: dict[str, int] | None) -> dict[str, int] | None:
+        """Accept exactly the shapes Strata's server accepts, so a bad one is a 422 here."""
+        # PydanticCustomError, not ValueError: /v1/chat/completions returns exc.errors()
+        # as the 422 body, and a ValueError in its ctx is not JSON-serializable (a 500).
+        if v is None:
+            return v
+        if set(v) not in ({"messages"}, {"tokens"}, {"message", "chars"}):
+            raise PydanticCustomError(
+                "strata_prefix_shape",
+                'strata_prefix must be {"messages": K}, {"message": I, "chars": N} '
+                'or {"tokens": N}',
+            )
+        for key, value in v.items():
+            least = 0 if key == "message" else 1
+            if value < least:
+                raise PydanticCustomError(
+                    "strata_prefix_value",
+                    "strata_prefix.{key} must be a whole number of {least} or more",
+                    {"key": key, "least": least},
+                )
+        return v
 
 
 class StopGenerationRequest(BaseModel):
@@ -1464,8 +1520,20 @@ class TrainingConfig(BaseModel):
         validation_alias=AliasChoices("num_gpus", "num_gpu"),
         description=(
             "GPU count used for fine-tuning. 1 = single GPU (default); >1 launches multi-GPU "
-            "distributed training via deepspeed --num_gpus and lifts the "
-            "CUDA_VISIBLE_DEVICES restriction automatically"
+            "distributed training via deepspeed (NVIDIA only) on the first num_gpus cards the "
+            "service may use. A CUDA_VISIBLE_DEVICES the service runs with limits those cards; "
+            "asking for more than are visible is refused (400). With gpu_indexes set it is "
+            "derived from it, and a different value is refused (400)"
+        ),
+    )
+    gpu_indexes: list[int] | None = Field(
+        default=None,
+        description=(
+            "GPUs to fine-tune on, by the index GET /system/resources gives them "
+            "(gpus[].index), as for POST /inference/load_model. Omitted: the first card "
+            "(num_gpus 1) or the first num_gpus visible NVIDIA cards. An empty list is "
+            "refused (400). Order does not matter. Cards must be of one vendor, the one this "
+            "backend's environment runs (TRUSTA_ACCEL); more than one card needs NVIDIA"
         ),
     )
 
@@ -1614,6 +1682,22 @@ class ModelStatus(InferenceSharedFields):
     llama_server_binary: str | None = Field(
         default=None,
         description="[llama_server] Absolute path of the binary this load runs",
+    )
+    llama_server_device: str | None = Field(
+        default=None,
+        description=(
+            "[llama_server] The --device this load runs on, whether the request named it or "
+            "this service chose it for a machine set up for Intel. None: llama.cpp picked"
+        ),
+    )
+    gpu_devices: list[dict[str, Any]] | None = Field(
+        default=None,
+        description=(
+            "GPUs the load runs on, one entry per GPU: index (GET /system/resources), "
+            "vendor, name, engine_device (the engine's own name for it: cuda:0, Vulkan1, "
+            "level_zero:0). From gpu_indexes, or for llama_server from the --device it was "
+            "pinned to. None: the engine chose and this service cannot tell which"
+        ),
     )
     llama_server_np: int | None = Field(
         default=None,
@@ -2172,6 +2256,13 @@ class MemoryInfo(BaseModel):
     free_gb: float | None = None
     percent: float | None = None  # System DRAM used percent
     system_used_gb: float | None = None  # Total system used
+    # scope=process with the service in its own cgroup: memory.current of that cgroup
+    # and its anon / page-cache / shmem split. Includes reclaimable page cache, so it is
+    # a breakdown beside used_gb (PSS), not a replacement for it.
+    app_cgroup_gb: float | None = None
+    app_anon_gb: float | None = None
+    app_file_gb: float | None = None
+    app_shmem_gb: float | None = None
 
     note: str | None = None
 
@@ -2205,12 +2296,56 @@ class GPUInfo(BaseModel):
     gpu_util: float | None = None  # GPU Compute Usage %
     temperature: float | None = None
     vendor: str | None = None  # nvidia | intel | amd | unknown
+    # Which runtime numbers this entry, and its number there. "cuda": NVML's index, the one
+    # nvidia-smi prints (PCI bus order). "xpu": torch.xpu's index, which is Level Zero's.
+    # None: found only by the OS (DXGI on Windows, DRM sysfs on Linux), which no torch build
+    # of this install can use; llama.cpp's Vulkan build still can. ``index`` is the number a
+    # load's gpu_indexes takes; these two say what it is to the engine.
+    backend: str | None = None
+    backend_index: int | None = None
     # An integrated adapter's "VRAM" is carved out of system RAM: it reports tens
     # of GB free while being useless as a model-loading target. Anything sizing a
     # load has to exclude these rather than sum them in. Derived from DXGI's
     # DedicatedVideoMemory, not from the vendor name -- a discrete Intel Arc must
     # stay is_integrated=False.
     is_integrated: bool = False
+    # Spec mode only (None in usage mode): what this card is to the engines of the running
+    # environment. A backend process runs in one environment (TRUSTA_ACCEL: the CUDA or the
+    # XPU build of torch, and the llama-server and Strata builds installed with it), and can
+    # only say what that one can do; the environment is the deployment's setting, changed on the
+    # host by whoever runs the backend, never through the API. So every card is
+    # listed, and these say which engines can load on it here and why the others cannot.
+    # native_accel: the environment this card's vendor needs ("cuda" for NVIDIA, "xpu" for
+    # Intel), to compare with gpu.environment.accel. A card whose native_accel differs needs
+    # the other environment, for every engine.
+    native_accel: str | None = None
+    engines: list[str] | None = None
+    # engine -> why it cannot use this card in this environment.
+    engine_issues: dict[str, str] | None = None
+    # The llama-server --device id this card is ("CUDA0", "Vulkan1") and its backend, also for
+    # a card of the other environment, which llama_server still does not take.
+    llama_device: str | None = None
+    llama_backend: str | None = None
+    # Spec mode only: whether POST /training/start takes this card in gpu_indexes, and why not.
+    # The same check the request runs. Fine-tuning is NVIDIA's (Intel only as one card of an
+    # XPU environment, without DeepSpeed); more than one card in a run needs NVIDIA.
+    fine_tuning: bool | None = None
+    fine_tuning_issue: str | None = None
+
+
+class GpuEnvironment(BaseModel):
+    """The environment the backend runs in, as far as GPU selection depends on it."""
+
+    # The torch build: "cuda", "xpu", or None when neither TRUSTA_ACCEL nor torch says.
+    accel: str | None = None
+    # Engines this host can start (the same list as /health supported_engines).
+    engines: list[str] = Field(default_factory=list)
+    # Backends of the installed llama-server build ("CUDA", "SYCL", "Vulkan"); None when its
+    # device list could not be read, with llama_error saying why.
+    llama_backends: list[str] | None = None
+    llama_error: str | None = None
+    # The Strata engine's build, "cuda" or "sycl", when Strata is offered.
+    strata_backend: str | None = None
 
 
 class DiskDevice(BaseModel):
@@ -2242,6 +2377,33 @@ class GPUResource(BaseModel):
 
     available: bool
     gpus: list[GPUInfo]
+    # Spec mode only; None in usage mode and in resource history.
+    environment: GpuEnvironment | None = None
+    # engine -> the gpu_indexes to pre-select: the cards native to this environment (CUDA
+    # first when the environment does not say), discrete ones over integrated, one for Strata.
+    default_gpu_indexes: dict[str, list[int]] | None = None
+    # engine -> how cards may be combined in one load: "same_backend" (one vendor, the torch
+    # build's; llama_server too), "single" (Strata takes one card).
+    selection_rules: dict[str, str] | None = None
+
+
+class AppDiskEntry(BaseModel):
+    """One location the service's data occupies on disk."""
+
+    category: str  # "models", "offload", "runtime" or "open_files"
+    path: str
+    label: str | None = None  # registry label, for a model
+    size_gb: float
+    size_bytes: int  # exact; size_gb is rounded for display
+
+
+class AppDiskUsage(BaseModel):
+    """Disk space this service's own data occupies (scope=process)."""
+
+    total_gb: float
+    by_category: dict[str, float]
+    entries: list[AppDiskEntry]
+    skipped: list[str] = Field(default_factory=list)  # protected or unreadable paths
 
 
 class DiskResource(BaseModel):
@@ -2250,12 +2412,17 @@ class DiskResource(BaseModel):
     devices: list[DiskDevice] | None = None
     mounts: list[DiskMount]
     main: DiskMount | None = None
+    app: AppDiskUsage | None = None  # only with scope=process in usage mode
 
 
 class SystemResourcesResponse(BaseModel):
     """System resources API response."""
 
     mode: str  # "spec" or "usage"
+    scope: str = "system"  # "system" (whole machine) or "process" (this service's tree)
+    # scope=process only: how the service's processes were found, "cgroup" (its own
+    # scope, which keeps reparented children) or "process_tree" (parent/child links).
+    process_source: str | None = None
     timestamp: str
     cpu: CPUInfo
     gpu: GPUResource

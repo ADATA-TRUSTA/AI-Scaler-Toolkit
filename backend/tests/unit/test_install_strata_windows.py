@@ -92,8 +92,14 @@ def tree(tmp_path):
 
 def _run(project, bin_dir, **env):
     full = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}", **env}
-    for key in ("TRUSTA_STRATA_PACKAGE", "TRUSTA_STRATA_DIR", "TRUSTA_STRATA_SETUP_ARGS",
-                "TRUSTA_STRATA_DATA_DIR"):
+    for key in (
+        "TRUSTA_STRATA_PACKAGE",
+        "TRUSTA_STRATA_DIR",
+        "TRUSTA_STRATA_SETUP_ARGS",
+        "TRUSTA_STRATA_DATA_DIR",
+        "TRUSTA_STRATA_CUSTOM_LABEL",
+        "TRUSTA_STRATA_GGUF_FILES",
+    ):
         if key not in env:
             full.pop(key, None)
     return subprocess.run(
@@ -177,6 +183,33 @@ def test_the_gguf_folder_reaches_setup_as_one_argument(tree, tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     argv = json.loads((project.parent / "strata" / "setup-argv.json").read_text())
     assert argv[-6:] == ["--family", "qwen", "--model", "IQ3_S", "--gguf-dir", str(folder)]
+
+
+def test_a_custom_build_s_label_and_files_reach_setup_as_one_argument_each(tree, tmp_path):
+    # the person's own Qwen4-35B-A3B files: a label and paths that may hold spaces
+    project, bin_dir = tree
+    first = "D:\\my tune\\a-00001-of-00002.gguf"
+    result = _run(
+        project,
+        bin_dir,
+        TRUSTA_STRATA_SETUP_ARGS="--family qwen4-35b-a3b --model UD-Q4_K_XL",
+        TRUSTA_STRATA_CUSTOM_LABEL="My tune v2",
+        TRUSTA_STRATA_GGUF_FILES=f"shard1={first}\nshard2={first}\n",
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    argv = json.loads((project.parent / "strata" / "setup-argv.json").read_text())
+    assert argv[-10:] == [
+        "--family",
+        "qwen4-35b-a3b",
+        "--model",
+        "UD-Q4_K_XL",
+        "--custom-label",
+        "My tune v2",
+        "--gguf-file",
+        f"shard1={first}",
+        "--gguf-file",
+        f"shard2={first}",
+    ]
 
 
 def test_an_engine_without_deep_sleep_is_refused_and_not_recorded(tree, tmp_path):

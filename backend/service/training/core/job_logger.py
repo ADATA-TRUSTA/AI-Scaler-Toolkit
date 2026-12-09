@@ -111,6 +111,7 @@ def is_terminal_event(ev: dict[str, Any]) -> bool:
 def build_resource_snapshot(
     training_config: Any = None,  # noqa: ANN401 - duck-typed training config, accessed via getattr
     probe: dict[str, Any] | None = None,
+    peer_cuda_memory: dict[int, int] | None = None,
 ) -> dict[str, Any]:
     """
     Assemble a GPU/DRAM/SSD + process-memory snapshot.
@@ -118,7 +119,8 @@ def build_resource_snapshot(
     Reuses ``system_monitor`` for the rich node-level numbers and merges the
     lightweight ``/proc`` probe (VmRSS/USS/cuda) for DeepSpeed offload attribution.
     Shape of cpu/gpu/disk matches the existing ``ResourceLog`` so the history
-    endpoint keeps working unchanged.
+    endpoint keeps working unchanged. ``peer_cuda_memory`` is the other ranks' torch
+    memory per GPU (see ``rank_gpu_memory``), passed through to ``get_gpu_resource``.
     """
     ts = time.time()
     cpu_payload: dict | None = None
@@ -144,7 +146,9 @@ def build_resource_snapshot(
         pass
 
     try:
-        gpu_info = system_monitor.get_gpu_resource("usage", force_by_process=True)
+        gpu_info = system_monitor.get_gpu_resource(
+            "usage", force_by_process=True, peer_cuda_memory=peer_cuda_memory
+        )
         if gpu_info:
             gpus_payload = [
                 {
@@ -425,7 +429,14 @@ class JobLogWriter:
         self._write_meta(status=status, result=result, finished_at=time.time())
 
     def close(self) -> None:
-        """Close the underlying log file handles."""
+        """
+        Close the underlying log file handles, and record in meta.json that it is done.
+
+        The record is what lets the log stream, which ends on a terminal event, tell
+        "nothing more is coming" from "the worker is still writing": the memory summary
+        is written after the terminal event, and a stream that left at the terminal event
+        never delivered it (F-0098).
+        """
         with self._lock:
             if self._closed:
                 return
@@ -435,3 +446,11 @@ class JobLogWriter:
                     f.close()
                 except Exception:
                     pass
+            try:
+                existing = json.loads(self.meta_path.read_text(encoding="utf-8"))
+                self._write_meta(
+                    status=existing.get("status", self._cur_phase),
+                    log_closed_at=time.time(),
+                )
+            except Exception:
+                pass

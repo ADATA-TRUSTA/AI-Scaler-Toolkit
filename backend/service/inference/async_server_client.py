@@ -40,13 +40,56 @@ from ..settings import (
     VLLM_SERVED_MODEL_NAME,
     configure_logging,
 )
-from .model_family import is_qwen35_family
 
 logger = configure_logging(__name__)
 
 # Engines that expose an OpenAI-compatible HTTP server and can therefore be
 # reached directly from the main process (bypassing the worker + queue).
 SERVER_ENGINES = (InferenceEngine.LLAMA_SERVER, InferenceEngine.VLLM, InferenceEngine.STRATA)
+
+# Graded reasoning levels from least to most, for mapping a level a template rejects onto
+# the nearest one it accepts.
+_REASONING_EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max")
+# A template's allow-list for its reasoning_effort variable, e.g. Qwen4's
+# ``reasoning_effort not in ('xhigh', 'high', 'low', 'off')``.
+_TEMPLATE_EFFORT_LIST_RE = re.compile(r"reasoning_effort\s+(?:not\s+)?in\s*[\(\[]([^\)\]]*)[\)\]]")
+
+
+def template_reasoning_efforts(template: str | None) -> frozenset[str] | None:
+    """
+    The reasoning_effort values a chat template accepts, or None when it declares none.
+
+    Only an explicit membership test counts. gpt-oss reads the variable without checking
+    it, so it returns None and every level is passed through as before.
+    """
+    match = _TEMPLATE_EFFORT_LIST_RE.search(template or "")
+    if match is None:
+        return None
+    levels = frozenset(re.findall(r"[\'\"]([A-Za-z0-9_+-]+)[\'\"]", match.group(1)))
+    return levels or None
+
+
+def fit_reasoning_effort(level: str, accepted: frozenset[str] | None) -> str:
+    """
+    ``level`` if the template accepts it, else the nearest graded level it does accept.
+
+    Qwen4's template raises on anything outside xhigh/high/low/off, which llama-server
+    returned as HTTP 500 for the common "medium". A tie goes to the higher level: asking
+    for medium should not silently think less than asked.
+    """
+    if accepted is None or level in accepted or level not in _REASONING_EFFORT_ORDER:
+        return level
+    wanted = _REASONING_EFFORT_ORDER.index(level)
+    candidates = [lv for lv in _REASONING_EFFORT_ORDER if lv in accepted]
+    if not candidates:
+        return level
+    return min(
+        candidates,
+        key=lambda lv: (
+            abs(_REASONING_EFFORT_ORDER.index(lv) - wanted),
+            -_REASONING_EFFORT_ORDER.index(lv),
+        ),
+    )
 
 
 def is_server_engine(config: InferenceConfig | None) -> bool:
@@ -294,86 +337,6 @@ def _merge_images(messages: list[dict[str, Any]], images: Any = None) -> list[di
     return merged
 
 
-def _is_qwen_model(model_name: Any) -> bool:  # noqa: ANN401 - accepts model id of any incoming type
-    return "qwen" in str(model_name or "").lower()
-
-
-def _is_qwen35_model(model_name: Any, model_path: str | None = None) -> bool:  # noqa: ANN401 - accepts model id of any incoming type
-    """Detect the Qwen3.5-generation family from declared arch, name as fallback."""
-    return is_qwen35_family(model_path=model_path, model_name=model_name)
-
-
-def _apply_thinking_tag(
-    messages: list[dict[str, Any]],
-    enable_thinking: bool | None,
-    model_name: str,
-    model_path: str | None = None,
-) -> list[dict[str, Any]]:
-    """
-    Append ``/think`` or ``/no_think`` to the last user message for Qwen.
-
-    Ported from the dev llama_server_runner: alongside
-    ``chat_template_kwargs.enable_thinking`` this is Qwen's belt-and-braces way
-    of toggling reasoning. No-op unless the model is a Qwen model and
-    ``enable_thinking`` is explicitly set. Copies before mutating so the caller's
-    messages are not modified in place.
-
-    Qwen3.5 is excluded: its chat template has no /think soft switch (thinking
-    is toggled solely by ``chat_template_kwargs.enable_thinking``), and the
-    literal tag leaks into the prompt — verified against Qwen3.5-35B-A3B, whose
-    reasoning then treats the tag as part of the user's request.
-    """
-    if (
-        enable_thinking is None
-        or not _is_qwen_model(model_name)
-        or _is_qwen35_model(model_name, model_path)
-        or not messages
-    ):
-        return messages
-
-    last_user_idx = -1
-    for idx in range(len(messages) - 1, -1, -1):
-        if messages[idx].get("role") == "user":
-            last_user_idx = idx
-            break
-    if last_user_idx < 0:
-        return messages
-
-    tag = " /think" if enable_thinking else " /no_think"
-    msg = dict(messages[last_user_idx])
-    content = msg.get("content")
-
-    if isinstance(content, str):
-        stripped = content.rstrip()
-        if not (stripped.endswith("/think") or stripped.endswith("/no_think")):
-            msg["content"] = content + tag
-            messages = list(messages)
-            messages[last_user_idx] = msg
-            logger.info("[AsyncServerClient] Applied thinking tag '%s'", tag.strip())
-        return messages
-
-    if isinstance(content, list):
-        last_text_idx = -1
-        for idx in range(len(content) - 1, -1, -1):
-            part = content[idx]
-            if isinstance(part, dict) and str(part.get("type", "")).strip().lower() == "text":
-                last_text_idx = idx
-                break
-        if last_text_idx >= 0:
-            new_content = list(content)
-            part = dict(new_content[last_text_idx])
-            text = str(part.get("text", ""))
-            stripped = text.rstrip()
-            if not (stripped.endswith("/think") or stripped.endswith("/no_think")):
-                part["text"] = text + tag
-                new_content[last_text_idx] = part
-                msg["content"] = new_content
-                messages = list(messages)
-                messages[last_user_idx] = msg
-                logger.info("[AsyncServerClient] Applied thinking tag '%s'", tag.strip())
-    return messages
-
-
 def _extract_reasoning(obj: Any) -> str | None:  # noqa: ANN401 - OpenAI SDK delta/message object
     """
     Pull reasoning text out of an SDK delta/message.
@@ -429,8 +392,16 @@ def build_chat_payload(
 
     Mirrors the dev engine payload builders so the async path is behaviourally
     identical to the old queue path: role normalization, image merge, multimodal
-    reorder, Qwen thinking tag, and engine-specific repetition-penalty naming
-    (llama.cpp wants ``repeat_penalty``; vLLM wants ``repetition_penalty``).
+    reorder, and engine-specific repetition-penalty naming (llama.cpp wants
+    ``repeat_penalty``; vLLM wants ``repetition_penalty``).
+
+    Thinking is toggled only through ``chat_template_kwargs.enable_thinking``,
+    which llama-server, vLLM and Strata all pass to the template. The message
+    text is never touched: the old Qwen ``/think`` / ``/no_think`` suffix leaked
+    into templates without that soft switch (Qwen3.5 and later), and because it
+    landed only on the newest user turn, the next turn's history stopped matching
+    the cached prompt -- on Strata with Qwen3.8-Flash-Next, turn 2 reused 0 tokens
+    (2,356 ms vs 674 ms without it). ``model_path`` is kept for callers.
     """
     params = params or {}
     enable_thinking = params.get("enable_thinking")
@@ -438,7 +409,6 @@ def build_chat_payload(
     messages = normalize_message_roles(messages)
     messages = _merge_images(messages, params.get("images"))
     messages = reorder_multimodal_content(messages)
-    messages = _apply_thinking_tag(messages, enable_thinking, model, model_path)
 
     payload: dict[str, Any] = {
         "model": model,
@@ -518,6 +488,13 @@ def build_chat_payload(
     strata_amx = params.get("strata_amx")
     if strata_amx is not None and engine in (InferenceEngine.STRATA, InferenceEngine.LLAMA_SERVER):
         extra_body["strata_tune"] = {"amx": bool(strata_amx)}
+
+    # Strata's prompt-cache hints (strata_checkpoint, strata_prefix), sent where
+    # strata_tune goes; app.py has already checked that a strata_prefix still points at
+    # the same messages after AST rebuilt the list.
+    strata_hints = params.get("strata_hints")
+    if strata_hints and engine in (InferenceEngine.STRATA, InferenceEngine.LLAMA_SERVER):
+        extra_body.update(strata_hints)
 
     if extra_body:
         payload["extra_body"] = extra_body
@@ -827,10 +804,23 @@ def _server_timings(obj: Any) -> tuple[float, float] | None:  # noqa: ANN401 - O
     return prompt_ms / 1000.0, predicted_ms / 1000.0
 
 
+# What an engine server can answer to say that the request itself was at fault. Other 4xx
+# (401 for our own API key, 404 for a path we built) are this service's problem, not the
+# caller's, and stay a 500.
+CLIENT_FAULT_STATUSES = frozenset({400, 413, 422})
+
+
 def _as_runtime_error(exc: Exception) -> RuntimeError:
     """Wrap a transport/server error, carrying the classification alongside the text."""
     error = RuntimeError(str(exc))
     error.error_payload = classify_server_error(exc)  # type: ignore[attr-defined]
+    # The server's own verdict on the request, when it gave one: a 400 means the request
+    # was wrong (too long for n_ctx, say), which the caller must not see as a 500 -- the
+    # service is fine and retrying the same request cannot work (F-0093).
+    status = getattr(exc, "status_code", None)
+    error.upstream_status = (  # type: ignore[attr-defined]
+        status if isinstance(status, int) and status in CLIENT_FAULT_STATUSES else None
+    )
     return error
 
 
@@ -956,6 +946,9 @@ class AsyncServerClient:
         # declared architecture from the file instead of guessing from the name.
         self.model_path = model_path
         self.client = AsyncOpenAI(base_url=base_url, api_key=self.api_key)
+        # The loaded template's reasoning_effort allow-list (llama-server only), read once.
+        self._template_efforts: frozenset[str] | None = None
+        self._template_efforts_read = False
 
     async def _refuse_if_asleep(self) -> None:
         """
@@ -990,6 +983,42 @@ class AsyncServerClient:
         except Exception:  # pragma: no cover - defensive
             pass
 
+    async def _fit_params_to_template(self, params: dict[str, Any]) -> dict[str, Any]:
+        """
+        Map ``reasoning_effort`` onto a level the llama-server chat template accepts.
+
+        llama-server hands the level to the template as a variable, and a template with an
+        allow-list (Qwen4) raises on any other value. The list is read from ``/props`` once
+        per client, which lives as long as the loaded model. If ``/props`` cannot be read the
+        level is sent unchanged, as before.
+        """
+        level = params.get("reasoning_effort")
+        if not level or self.engine != InferenceEngine.LLAMA_SERVER:
+            return params
+        if not self._template_efforts_read:
+            self._template_efforts_read = True
+            root = self.base_url.rstrip("/").removesuffix("/v1")
+            try:
+                async with httpx2.AsyncClient(timeout=5.0) as http:
+                    response = await http.get(
+                        f"{root}/props", headers={"Authorization": f"Bearer {self.api_key}"}
+                    )
+                template = response.json().get("chat_template") if response.is_success else None
+                self._template_efforts = template_reasoning_efforts(template)
+            except (httpx2.HTTPError, OSError, ValueError, AttributeError) as e:
+                logger.warning("[AsyncServerClient] could not read the chat template: %s", e)
+        fitted = fit_reasoning_effort(str(level), self._template_efforts)
+        if fitted == level:
+            return params
+        logger.info(
+            "[AsyncServerClient] reasoning_effort %s is not one the template accepts (%s); "
+            "sending %s",
+            level,
+            ", ".join(sorted(self._template_efforts or ())),
+            fitted,
+        )
+        return {**params, "reasoning_effort": fitted}
+
     async def resolve_model(self, timeout_s: float = 5.0) -> str:
         """Return the served model id, querying ``/v1/models`` if unknown."""
         if self._model:
@@ -1017,7 +1046,7 @@ class AsyncServerClient:
         a server/transport error (mirrors the queue path so callers can reuse
         their existing OOM/error handling).
         """
-        params = params or {}
+        params = await self._fit_params_to_template(params or {})
         model = await self.resolve_model()
         payload = build_chat_payload(
             model, messages, params, stream=True, engine=self.engine, model_path=self.model_path
@@ -1282,7 +1311,7 @@ class AsyncServerClient:
         request_id: str | None = None,
     ) -> dict[str, Any]:
         """Non-stream chat completion, returning a manager-level result dict."""
-        params = params or {}
+        params = await self._fit_params_to_template(params or {})
         model = await self.resolve_model()
         payload = build_chat_payload(
             model, messages, params, stream=False, engine=self.engine, model_path=self.model_path

@@ -285,8 +285,9 @@ Each unit section is exactly what its `-m` selects, so the two files tagged both
 | `smoke/test_multigpu_training_matrix.py` | 3 | finetune, multigpu | real `deepspeed --num_gpus 2` through the production launcher: two ranks requested, every rank exits 0, rank 0 saves the adapter, the `__STATUS__` channel delivers. Cases: `smolvlm-lora-text-2gpu`, `smolvlm-lora-image-2gpu`, `qwen35-35b-lora-image-2gpu` | ≥2 NVIDIA GPUs + `deepspeed`; large checkpoints local only |
 | `smoke/test_image_training_effectiveness.py` | 6 | finetune, effectiveness | single-GPU image fine-tune under ZeRO-3 offload really teaches held-out identities: the base model answers 0/3 (control, same engine with the adapter off), the tuned one answers, the loss moved. Cases: `gemma4-e4b` (~14 min), `qwen35-35b` (~53 min) | CUDA + `deepspeed`; gemma-4-E4B-it / Qwen3.5-35B-A3B in a local hub cache; `dataset/mixed_finetune_demo/` |
 | `smoke/test_multigpu_image_effectiveness.py` | 4 | finetune, effectiveness, multigpu | the same check on the multi-GPU path, with the generation check running inside the ranks. Cases: `gemma4-e4b-2gpu`, `qwen35-35b-2gpu` | ≥2 NVIDIA GPUs, plus the above |
+| `smoke/test_multigpu_container_resource.py` | 1 | finetune, multigpu | a two-card LoRA run inside the backend container (the deployment's setup, checkout mounted as an overlay): some training-phase `resource` event shows memory on both cards. In a container NVML reports host PIDs, so rank 0 alone used to report only its own card (F-0153) | ≥2 NVIDIA GPUs, `sudo -n podman` or `podman`, the image `TESTS_CONTAINER_IMAGE` (default `localhost/trusta-ast-backend-cuda:latest`), Qwen2.5-0.5B cached |
 
-All four training modules are `linux_only` through the `finetune` path rule. Select
+All five training modules are `linux_only` through the `finetune` path rule. Select
 them by marker: `-m offload`, `-m multigpu`, `-m effectiveness`.
 
 ### e2e — isolated backend + real engine, auto-skip

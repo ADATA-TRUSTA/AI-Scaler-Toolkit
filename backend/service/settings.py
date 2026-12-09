@@ -566,6 +566,11 @@ VLLM_SERVER_PROJECT_DIR: str = _get_env_path(
 # Nothing of it ships here: engine="strata" starts that server from a Strata install its
 # own setup prepared, so these point at one. Empty STRATA_HOME = the engine is not offered.
 
+# Env var: TRUSTA_ACCEL -- "cuda" or "xpu", the accelerator the installer chose for this
+# machine. The same variable setup_env reads; the desktop launcher also records it in .env
+# so that a machine with both an NVIDIA and an Intel card runs Strata on the one that was
+# picked rather than always on NVIDIA. Empty = detect (NVIDIA first).
+TRUSTA_ACCEL: str = os.getenv("TRUSTA_ACCEL", "").strip().lower()
 # Env var: STRATA_HOME -- the Strata install (the directory holding serve/server.py)
 STRATA_HOME: str = os.getenv("STRATA_HOME", "")
 # Env var: STRATA_PYTHON -- the interpreter for serve/server.py (Strata's own venv)
@@ -606,6 +611,18 @@ STRATA_DATA_DIR: str = os.getenv("STRATA_DATA_DIR", "")
 # default, strata/ beside this project. The desktop launcher sets it to its data directory, out
 # of the program directory.
 STRATA_INSTALL_DIR: str = os.getenv("STRATA_INSTALL_DIR", "")
+# Env var: STRATA_SYCL_CONVERSATION_CACHE_MIB -- RAM (MiB) the Intel (SYCL) engine keeps finished
+# conversations in, so a new one reuses a long system prompt. The CUDA engine sizes this
+# itself; the SYCL one defaults to 0, and an agent's short request after each session (Hermes'
+# title) then overwrote the cached prompt: every new Hermes session re-read ~13K tokens
+# (~90 s on an Arc B390), and 37 ms with 2048. Added only when the run config and
+# strata_extra_args leave it unset; 0 adds nothing.
+_DEFAULT_STRATA_SYCL_CONVERSATION_CACHE_MIB: int = 2048
+STRATA_SYCL_CONVERSATION_CACHE_MIB: int = int(
+    os.getenv(
+        "STRATA_SYCL_CONVERSATION_CACHE_MIB", str(_DEFAULT_STRATA_SYCL_CONVERSATION_CACHE_MIB)
+    )
+)
 
 # ==================== Redis Configuration ====================
 # 💡 Edit here to change the Redis connection settings, or override with env vars

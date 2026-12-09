@@ -16,6 +16,33 @@ if str(PROJECT_ROOT) not in sys.path:
 if str(TESTS_DIR) not in sys.path:
     sys.path.insert(1, str(TESTS_DIR))
 
+# The model registry and the last-finetuned marker are written by every fine-tune that
+# finishes, at a path that follows the code rather than the test -- so a test that ran one
+# wrote into the developer's real service/configs (F-0059). Point them at a private copy,
+# seeded from the real registry so tests that look up a base model still find it, before
+# anything imports service.model_registry (which fixes the path at import). Services the
+# tests start inherit it. An explicit TRUSTA_CONFIG_DIR is left alone.
+import atexit  # noqa: E402
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
+
+if not os.environ.get("TRUSTA_CONFIG_DIR"):
+    _TEST_CONFIG_DIR = Path(tempfile.mkdtemp(prefix="trusta-test-configs-"))
+    _REAL_REGISTRY = PROJECT_ROOT / "service" / "configs" / "models_registry.json"
+    if _REAL_REGISTRY.is_file():
+        shutil.copy2(_REAL_REGISTRY, _TEST_CONFIG_DIR / _REAL_REGISTRY.name)
+    os.environ["TRUSTA_CONFIG_DIR"] = str(_TEST_CONFIG_DIR)
+    atexit.register(shutil.rmtree, _TEST_CONFIG_DIR, ignore_errors=True)
+
+# DeepSpeed's JIT builds (cpu_adam, async_io) go to ~/.cache/torch_extensions/<py>_<cu>/ by
+# default: shared by every venv of this user, and keyed by neither torch nor deepspeed
+# version, so the service and the tests -- or two venvs with different torch -- keep
+# rebuilding over each other (F-0061). The tests get a cache of their own beside this
+# checkout's venv. CI already sets its own; an explicit setting is left alone.
+os.environ.setdefault(
+    "TORCH_EXTENSIONS_DIR", str(PROJECT_ROOT / ".cache" / "torch_extensions-tests")
+)
+
 # DeepSpeed JIT-builds its C++/CUDA ops (CPUAdam for CPU offload, async_io for
 # NVMe offload) via torch.utils.cpp_extension, which shells out to `ninja` on
 # PATH. `ninja` ships as a wheel, so it lives in the interpreter's own bin/ —
@@ -263,6 +290,38 @@ def measure_memory(request):
         line = tracked.format_line()
         print(f"\n{line}  [{request.node.name}]")
         request.node.user_properties.append(("memory", summary))
+
+
+# --------------------------------------------------------------------------
+# DeepSpeed state left behind by in-process training
+#
+# A smoke test that trains inside the pytest process (offload matrix, image
+# effectiveness) builds TrainingArguments(deepspeed=...), which registers a
+# process-global ZeRO-3 config in transformers and sets ACCELERATE_USE_DEEPSPEED.
+# Neither is cleared when the test ends, so every later `from_pretrained` in the
+# same process -- including the inference worker the transformers smoke test
+# forks -- believes ZeRO-3 is on and refuses `device_map`
+# ("DeepSpeed Zero-3 is not compatible with passing a `device_map`").
+# In the service, training always runs in its own process, so this is test-only.
+# --------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _reset_deepspeed_globals():  # noqa: ANN202
+    """Clear the ZeRO-3 globals a test may have set, so they cannot leak into the next."""
+    env_before = os.environ.get("ACCELERATE_USE_DEEPSPEED")
+    yield
+    # Only touch modules the test actually imported: unit tests must stay import-light.
+    ds_integration = sys.modules.get("transformers.integrations.deepspeed")
+    if ds_integration is not None:
+        ds_integration.unset_hf_deepspeed_config()
+    accel_state = sys.modules.get("accelerate.state")
+    if accel_state is not None:
+        accel_state.AcceleratorState._reset_state(reset_partial_state=True)
+    if env_before is None:
+        os.environ.pop("ACCELERATE_USE_DEEPSPEED", None)
+    else:
+        os.environ["ACCELERATE_USE_DEEPSPEED"] = env_before
 
 
 # --------------------------------------------------------------------------

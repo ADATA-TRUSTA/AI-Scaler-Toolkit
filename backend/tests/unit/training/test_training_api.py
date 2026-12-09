@@ -30,6 +30,24 @@ def _on_linux(monkeypatch):
     monkeypatch.setattr(platform_support.platform, "system", lambda: "Linux")
 
 
+def _two_nvidia_gpus(monkeypatch):
+    """A host with two NVIDIA cards and no CUDA_VISIBLE_DEVICES: num_gpus 2 is checked against it."""
+    from service.config_models import GPUInfo, GPUResource
+
+    gpus = [
+        GPUInfo(
+            index=i, name="RTX", total_gb=16.0, vendor="nvidia", backend="cuda", backend_index=i
+        )
+        for i in (0, 1)
+    ]
+    monkeypatch.setattr(
+        app_module.system_monitor,
+        "get_gpu_resource",
+        lambda mode: GPUResource(available=True, gpus=gpus),
+    )
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
+
+
 def _training_payload(**overrides):
     payload = {
         "model_name": "demo-model",
@@ -46,7 +64,7 @@ def _training_payload(**overrides):
 def test_training_start_returns_current_contract(monkeypatch):
     captured = {}
 
-    def _fake_start_training(config):
+    def _fake_start_training(config, gpu=None):
         captured["config"] = config
         return {"job_id": "train-123"}
 
@@ -70,7 +88,7 @@ def test_training_start_returns_current_contract(monkeypatch):
 def test_training_start_warns_when_an_inference_model_is_loaded(monkeypatch):
     monkeypatch.setattr(app_module.model_manager, "is_loaded", lambda: True)
     monkeypatch.setattr(
-        app_module.training_manager, "start_training", lambda config: {"job_id": "train-123"}
+        app_module.training_manager, "start_training", lambda config, **_: {"job_id": "train-123"}
     )
 
     response = client.post("/training/start", json=_training_payload())
@@ -85,7 +103,7 @@ def test_training_start_warns_when_an_inference_model_is_loaded(monkeypatch):
 def test_training_start_has_no_warnings_key_when_nothing_is_loaded(monkeypatch):
     monkeypatch.setattr(app_module.model_manager, "is_loaded", lambda: False)
     monkeypatch.setattr(
-        app_module.training_manager, "start_training", lambda config: {"job_id": "train-123"}
+        app_module.training_manager, "start_training", lambda config, **_: {"job_id": "train-123"}
     )
 
     response = client.post("/training/start", json=_training_payload())
@@ -95,9 +113,10 @@ def test_training_start_has_no_warnings_key_when_nothing_is_loaded(monkeypatch):
 
 
 def test_training_start_accepts_num_gpu_alias(monkeypatch):
+    _two_nvidia_gpus(monkeypatch)
     captured = {}
 
-    def _fake_start_training(config):
+    def _fake_start_training(config, gpu=None):
         captured["config"] = config
         return {"job_id": "train-123"}
 

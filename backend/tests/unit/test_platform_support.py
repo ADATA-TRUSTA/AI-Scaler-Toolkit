@@ -48,10 +48,35 @@ def _inference_payload(**overrides):
 
 @pytest.fixture(autouse=True)
 def _no_strata_checkout(monkeypatch):
-    """Strata is offered only where a checkout is configured; keep a local .env out of these."""
+    """
+    Keep this host's Strata out: an install a local .env names, or a package in vendor/.
+
+    Strata is offered when it is set up or when a first load can install it. Clearing
+    STRATA_HOME alone left the second path open: a GPU host with a strata-sleep package in
+    the git-ignored vendor/ still listed strata, and the expected engine lists failed there.
+    """
     from service.inference.engines import strata_engine
 
     monkeypatch.setattr(strata_engine, "STRATA_HOME", "")
+    monkeypatch.setattr(strata_engine, "strata_installable", lambda: False)
+
+
+def _two_nvidia_gpus(monkeypatch):
+    """A host with two NVIDIA cards and no CUDA_VISIBLE_DEVICES: num_gpus 2 is checked against it."""
+    from service.config_models import GPUInfo, GPUResource
+
+    gpus = [
+        GPUInfo(
+            index=i, name="RTX", total_gb=16.0, vendor="nvidia", backend="cuda", backend_index=i
+        )
+        for i in (0, 1)
+    ]
+    monkeypatch.setattr(
+        app_module.system_monitor,
+        "get_gpu_resource",
+        lambda mode: GPUResource(available=True, gpus=gpus),
+    )
+    monkeypatch.delenv("CUDA_VISIBLE_DEVICES", raising=False)
 
 
 def _pretend(monkeypatch, system: str) -> None:
@@ -174,7 +199,7 @@ def test_training_start_proceeds_on_linux(monkeypatch):
     monkeypatch.setattr(
         app_module.training_manager,
         "start_training",
-        lambda config: {"status": "starting", "session_id": "job-1"},
+        lambda config, **_: {"status": "starting", "session_id": "job-1"},
     )
 
     response = client.post("/training/start", json=_training_payload())
@@ -328,11 +353,12 @@ def test_training_start_proceeds_without_deepspeed_on_xpu_and_with_it_on_cuda(
 ):
     _pretend(monkeypatch, "Linux")
     _torch_build(monkeypatch, version)
+    _two_nvidia_gpus(monkeypatch)
     monkeypatch.setattr(app_module.model_manager, "is_loaded", lambda: False, raising=False)
     monkeypatch.setattr(
         app_module.training_manager,
         "start_training",
-        lambda config: {"status": "starting", "session_id": "job-1"},
+        lambda config, **_: {"status": "starting", "session_id": "job-1"},
     )
 
     response = client.post("/training/start", json=_training_payload(**overrides))

@@ -58,9 +58,13 @@ class TrainingManager:
 
     # --- public facade methods -------------------------------------------------
 
-    def start_training(self, config: TrainingConfig) -> dict[str, Any]:
+    def start_training(
+        self, config: TrainingConfig, gpu: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """
         Start training (non-blocking).
+
+        ``gpu`` is the cards /training/start chose (``TrainingGpuPlan.for_worker()``), or None.
 
         This will:
         - Save the current training configuration for debugging/inspection.
@@ -78,7 +82,7 @@ class TrainingManager:
             self._save_config(config)
             logger.info(f"Starting training with method={config.method}, model={config.model_name}")
 
-            result = training_process_manager.start_training(config)
+            result = training_process_manager.start_training(config, gpu=gpu)
             logger.info("Training start command sent to worker process")
             return result
 

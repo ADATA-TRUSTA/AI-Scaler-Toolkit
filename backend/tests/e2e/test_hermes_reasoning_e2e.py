@@ -60,7 +60,7 @@ from pathlib import Path
 
 import httpx2
 import pytest
-from model_fixtures import local_snapshot
+from model_fixtures import local_snapshot, model_ggufs
 
 from service import settings as service_settings
 
@@ -133,10 +133,10 @@ def _vllm_importable() -> bool:
 
 
 def _gguf_path() -> str | None:
-    snapshot = local_snapshot(GGUF_REPO)
+    snapshot = local_snapshot(GGUF_REPO, allow_partial=True)
     if snapshot is None:
         return None
-    files = sorted(Path(snapshot).glob("*.gguf"))
+    files = model_ggufs(snapshot)
     preferred = [f for f in files if "Q4_K_M" in f.name] or files
     return str(preferred[0]) if preferred else None
 
@@ -366,8 +366,8 @@ def _graded_config(engine: str) -> dict:
         pytest.skip(f"llama-server binary not found/executable: {LLAMA_BINARY}")
     gguf = os.environ.get("HERMES_E2E_GRADED_GGUF")
     if not gguf:
-        snapshot = local_snapshot(GRADED_GGUF_REPO)
-        files = sorted(Path(snapshot).glob("*.gguf")) if snapshot else []
+        snapshot = local_snapshot(GRADED_GGUF_REPO, allow_partial=True)
+        files = model_ggufs(snapshot, prefer="gpt-oss") if snapshot else []
         gguf = str(files[0]) if files else None
     if not gguf or not Path(gguf).is_file():
         pytest.skip(f"no GGUF of {GRADED_GGUF_REPO} (set HERMES_E2E_GRADED_GGUF)")

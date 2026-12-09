@@ -96,8 +96,10 @@ Available query parameters: `margin_mib` (default 1024), `verify`, `include_per_
 | tensor override | `-ot` / `--override-tensor` (the `=CPU` parts are counted)|
 | others | `-fa`, `-ts`, `--no-kv-offload` / `-nkvo`, `--swa-full`, `-m` |
 
-Both `--flag=value` and `-flag value` forms work; `--mlock` / `--no-mmap` do not change the total
-but do add a note that the host side turns from page cache into real RSS. Remaining flags are listed in `parsed_args.ignored`.
+Both `--flag=value` and `-flag value` forms work; `-lm` / `--load-mode` (`none`, `mlock`, `mmap+mlock`, `dio`) and the
+older `--mlock` / `--no-mmap` do not change the total but do add a note that the host side turns from page cache into real RSS.
+llama.cpp v1.0 removed `--no-mmap` / `--mlock`; when the installed llama-server has `--load-mode`, the engine rewrites
+them (`--no-mmap` → `none`, `--mlock` → `mmap+mlock`, both → `mlock`) and logs a warning, so saved configs keep starting. Remaining flags are listed in `parsed_args.ignored`.
 
 **Precedence**: parameters inside `llama_server_extra_args` override the JSON `n_gpu_layers` / `n_ctx` fields —
 consistent with llama-server appending extra args at the end of the command line and llama.cpp letting the later value win.
@@ -273,7 +275,9 @@ python scripts/gguf_recommend_report.py <dir> --no-verify   # purely analytic, f
 ```
 
 The `mmproj-*.gguf` next to a multimodal model is not counted in the table, but its file size is listed under that model as a reminder —
-`--mmproj` is extra VRAM.
+`--mmproj` is extra VRAM. The estimate endpoints do not count it either: with Qwen4-35B-A3B's Q8_0 mmproj, the GPU
+also holds the 586 MiB projector file and a 248 MiB vision compute buffer, so leave that much headroom when a
+model is loaded with its projector.
 
 ---
 
@@ -318,6 +322,12 @@ gpt-oss), dense and MoE, tied and untied, SWA, and hybrid linear attention:
 | GPU / host weights | at most 1 MiB (rounding only) |
 | GPU / host KV cache and recurrent state | at most 1 MiB (rounding only) |
 | GPU compute buffer | +0% ~ +26% on real models (always an overestimate) |
+
+Qwen4-35B-A3B Q4_K_M (`qwen4exp`: 30 linear-attention layers, 10 full-attention layers with a QSA indexer cache, an
+10987 MiB per-layer embedding table kept on the host) was checked against a real llama-server load on llama.cpp b12977:
+GPU weights 12085 MiB, host weights 19278 MiB and context 863 MiB at `-c 32768 -ncmoe 18`, and GPU weights 9925 MiB
+with context 3263 MiB at `-c 131072 -ncmoe 23`, each within 1 MiB. The compute buffer is the exception there: 110 MiB
+estimated against 231 MiB reserved at 32k, and 442 against 349 MiB at 128k.
 
 Weights and KV **never** underestimated in any cross-check. The compute buffer is the only approximate term: ggml's
 allocator reuses the space freed by logits for the attention mask, so the two are combined with max rather than a sum;

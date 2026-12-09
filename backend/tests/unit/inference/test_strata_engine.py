@@ -121,15 +121,27 @@ def test_installable_needs_an_nvidia_gpu_the_script_and_the_package(monkeypatch,
 @pytest.mark.parametrize(
     ("win", "cuda_name", "sycl_name"),
     [
-        (False, "strata-sleep-0.2.11-sleep.1-linux-x86_64.tar.gz",
-         "strata-0.2.11-sleep.1-linux-x86_64-sycl.tar.gz"),
-        (True, "strata-sleep-0.2.11-sleep.1-windows-x86_64.zip",
-         "strata-0.2.11-sleep.1-windows-x86_64-sycl.zip"),
+        (
+            False,
+            "strata-sleep-0.2.11-sleep.1-linux-x86_64.tar.gz",
+            "strata-0.2.11-sleep.1-linux-x86_64-sycl.tar.gz",
+        ),
+        (
+            True,
+            "strata-sleep-0.2.11-sleep.1-windows-x86_64.zip",
+            "strata-0.2.11-sleep.1-windows-x86_64-sycl.zip",
+        ),
         # before 0.2.11-sleep.1 the Intel archive still had -sleep in its name
-        (False, "strata-sleep-0.2.7-sleep.2-linux-x86_64.tar.gz",
-         "strata-sleep-0.2.7-sleep.2-linux-x86_64-sycl.tar.gz"),
-        (True, "strata-sleep-0.2.7-sleep.2-windows-x86_64.zip",
-         "strata-sleep-0.2.7-sleep.2-windows-x86_64-sycl.zip"),
+        (
+            False,
+            "strata-sleep-0.2.7-sleep.2-linux-x86_64.tar.gz",
+            "strata-sleep-0.2.7-sleep.2-linux-x86_64-sycl.tar.gz",
+        ),
+        (
+            True,
+            "strata-sleep-0.2.7-sleep.2-windows-x86_64.zip",
+            "strata-sleep-0.2.7-sleep.2-windows-x86_64-sycl.zip",
+        ),
     ],
     ids=["linux", "windows", "linux-old-name", "windows-old-name"],
 )
@@ -179,6 +191,26 @@ def test_gpu_backend_prefers_nvidia_then_reads_the_cards(monkeypatch, tmp_path):
     monkeypatch.setattr(strata_engine, "_intel_gpu_windows", lambda: True)
     assert strata_engine.gpu_backend() == "sycl"
     monkeypatch.setattr(strata_engine, "_intel_gpu_windows", lambda: False)
+    assert strata_engine.gpu_backend() is None
+
+
+def test_gpu_backend_follows_the_accelerator_that_was_chosen(monkeypatch, tmp_path):
+    # A machine with both cards, where the person installing picked the Intel one.
+    monkeypatch.setattr(strata_engine.shutil, "which", lambda name: "/usr/bin/nvidia-smi")
+    monkeypatch.setattr(strata_engine, "TRUSTA_ACCEL", "xpu")
+    assert strata_engine.gpu_backend() == "sycl"
+
+    # And the other way round, taken at its word even where no NVIDIA tool answers.
+    monkeypatch.setattr(strata_engine.shutil, "which", lambda name: None)
+    monkeypatch.setattr(strata_engine, "TRUSTA_ACCEL", "cuda")
+    assert strata_engine.gpu_backend() == "cuda"
+
+    # Anything that is not one of the two builds is no decision: detection answers.
+    monkeypatch.setattr(strata_engine.os, "name", "posix")
+    monkeypatch.setattr(strata_engine, "_DRM_DEVICES", tmp_path)
+    monkeypatch.setattr(strata_engine, "TRUSTA_ACCEL", "rocm")
+    assert strata_engine.gpu_backend() is None
+    monkeypatch.setattr(strata_engine, "TRUSTA_ACCEL", "")
     assert strata_engine.gpu_backend() is None
 
 
@@ -312,6 +344,45 @@ def test_run_config_keeps_the_source_values_by_default(monkeypatch):
     assert run["args"][run["args"].index("--max-context") + 1] == "65536"
     assert run["args"][run["args"].index("--vram-reserve-mib") + 1] == "8150"
     assert run["sleep_mode"] is True  # on wherever the engine has it (engine_sleeps)
+
+
+def _sycl_engine(monkeypatch):
+    """build_run_config against an Intel (SYCL) engine."""
+    monkeypatch.setattr(strata_engine, "STRATA_ENGINE_BINARY", "/opt/sleep/strata")
+    monkeypatch.setattr(strata_engine, "engine_backend", lambda: "sycl")
+    monkeypatch.setattr(strata_engine, "engine_sleeps", lambda: False)
+    monkeypatch.setattr(strata_engine, "STRATA_SYCL_CONVERSATION_CACHE_MIB", 2048)
+
+
+def test_a_sycl_engine_keeps_finished_conversations_for_the_next_session(monkeypatch):
+    _sycl_engine(monkeypatch)
+    args = build_run_config(_strata(), SOURCE, "/r/engine.log")["args"]
+    assert args[args.index("--conversation-cache-mib") + 1] == "2048"
+    # a CUDA engine sizes its own, so nothing is added there
+    monkeypatch.setattr(strata_engine, "engine_backend", lambda: "cuda")
+    assert "--conversation-cache-mib" not in build_run_config(_strata(), SOURCE, "/r/e.log")["args"]
+
+
+@pytest.mark.parametrize("where", ["run config", "extra args", "extra args with =", "setting 0"])
+def test_the_conversation_cache_someone_chose_is_kept(monkeypatch, where):
+    _sycl_engine(monkeypatch)
+    source, extra = SOURCE, None
+    if where == "run config":
+        source = {**SOURCE, "args": [*SOURCE["args"], "--conversation-cache-mib", "512"]}
+    elif where == "extra args":
+        extra = ["--conversation-cache-mib", "0"]
+    elif where == "extra args with =":
+        extra = ["--conversation-cache-mib=4096"]
+    else:
+        monkeypatch.setattr(strata_engine, "STRATA_SYCL_CONVERSATION_CACHE_MIB", 0)
+    args = build_run_config(_strata(strata_extra_args=extra), source, "/r/engine.log")["args"]
+    given = [a for a in args if a.startswith("--conversation-cache-mib")]
+    expected = {"run config": 1, "extra args": 1, "extra args with =": 1, "setting 0": 0}[where]
+    assert len(given) == expected
+    if where == "run config":
+        assert args[args.index("--conversation-cache-mib") + 1] == "512"
+    if where == "extra args":
+        assert args[args.index("--conversation-cache-mib") + 1] == "0"
 
 
 def test_extra_args_replace_the_run_configs_flags_or_add_them(monkeypatch):
@@ -487,6 +558,8 @@ def test_load_starts_the_server_with_the_run_config(checkout, tmp_path, monkeypa
     assert ready["served_context_length"] == 65536
     assert ready["llama_capabilities"] == ["chat", "vision", "multimodal"]
     assert ready["slot_restore_summary"]["restored"] is True
+    # the API process saves the conversation to this file before a sleep (F-0066)
+    assert ready["strata_slot_file"] == "strata-flash-next.slot-0.bin"
 
 
 def test_load_refuses_a_missing_or_foreign_run_config(checkout, tmp_path):
@@ -523,6 +596,44 @@ def test_the_run_config_is_found_from_the_registry_gguf_path(checkout, tmp_path)
         engine.load_model(_strata(strata_config_path=None, model_path=str(tmp_path / "x.gguf")))
 
 
+def test_a_qwen4_run_config_is_found_by_its_folder_and_build(checkout, tmp_path):
+    # Qwen4's GGUF builds run from a trunk view setup writes elsewhere: --native is not the
+    # registry's file, so the config is found by the folder it was given and its build
+    folder = tmp_path / "hub" / "UD-Q4_K_XL"
+    folder.mkdir(parents=True)
+    shard = folder / "Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf"
+    shard.write_text("gguf")
+    run = {
+        **SOURCE,
+        "args": ["--native", "/data/prepared/trunk40.gguf", "--ple-gguf", "/x"],
+        "model_name": "qwen4-35b-a3b-ud-q4_k_xl",
+        "own_gguf_dir": str(folder),
+    }
+    (checkout / "strata-qwen4-35b-a3b-ud-q4_k_xl.json").write_text(json.dumps(run))
+    other = {**run, "model_name": "qwen4-35b-a3b-ud-iq4_xs"}  # another build from the same folder
+    (checkout / "strata-qwen4-35b-a3b-ud-iq4_xs.json").write_text(json.dumps(other))
+
+    found = strata_engine.find_run_config(str(shard))
+    assert found == checkout / "strata-qwen4-35b-a3b-ud-q4_k_xl.json"
+    assert strata_engine.strata_model_choice(str(shard)) == ("qwen4-35b-a3b", "UD-Q4_K_XL")
+
+
+def test_a_model_of_another_shape_runs_on_the_engine_the_package_carries(checkout, monkeypatch):
+    # an engine is compiled for one geometry: Qwen4-35B-A3B runs on shapes/q4_lite/engine/strata
+    shape = checkout / "shapes" / "q4_lite" / "engine" / "strata"
+    shape.parent.mkdir(parents=True)
+    shape.write_text("")
+    (shape.parent / "BUILD.json").write_text(json.dumps({"shape": "q4_lite", "sleep_mode": True}))
+    run = build_run_config(_strata(), {**SOURCE, "exe": str(shape)}, "/r/engine.log")
+    assert run["exe"] == str(shape)
+    assert run["sleep_mode"] is True
+
+    # any other exe a config names (an older install's, upstream's component) is not taken
+    for exe in ("/elsewhere/strata", "component:strata-q4-lite"):
+        run = build_run_config(_strata(), {**SOURCE, "exe": exe}, "/r/engine.log")
+        assert run["exe"] == strata_engine.STRATA_ENGINE_BINARY
+
+
 # ------------------------------------------------------------- first-load setup
 def test_model_choice_is_setups_own_list():
     first = "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00001-of-00002.gguf"
@@ -534,7 +645,19 @@ def test_model_choice_is_setups_own_list():
     assert strata_engine.strata_model_choice(
         "Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf"
     ) == ("unsloth", "UD-Q4_K_XL")
-    # setup refuses these: a later shard, Unsloth's UD-IQ3_XXS, a plain K-quant
+    # Unsloth's v3.1 sets, which setup 0.2.28 takes (the v3.1 UD-IQ4_XS has four shards, the pinned one three)
+    for name, choice in (
+        ("Qwen3.8-Flash-Next-UD-IQ1_M-00001-of-00003.gguf", "UD-IQ1_M"),
+        ("Qwen3.8-Flash-Next-UD-Q2_0-00001-of-00003.gguf", "UD-Q2_0"),
+        ("Qwen3.8-Flash-Next-UD-IQ2_XS-00001-of-00003.gguf", "UD-IQ2_XS"),
+        ("Qwen3.8-Flash-Next-UD-Q2_K_XL-00001-of-00004.gguf", "UD-Q2_K_XL"),
+        ("Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00004.gguf", "UD-IQ3_XXS"),
+        ("Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00004.gguf", "UD-Q3_K_XL"),
+        ("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00004.gguf", "UD-IQ4_XS-v31"),
+        ("Qwen3.8-Flash-Next-UD-IQ4_XS-00001-of-00003.gguf", "UD-IQ4_XS"),
+    ):
+        assert strata_engine.strata_model_choice(name) == ("unsloth", choice)
+    # setup refuses these: a later shard, a UD-IQ3_XXS split in two (Unsloth's has four), a plain K-quant
     for name in (
         "Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-00002-of-00002.gguf",
         "Qwen3.8-Flash-Next-UD-IQ3_XXS-00001-of-00002.gguf",
@@ -827,30 +950,64 @@ def test_start_reports_the_server_so_the_api_can_stop_it_if_the_worker_dies(
     assert report["own_session"] is True
 
 
-def test_unload_saves_the_conversation_unless_asleep(checkout, monkeypatch):
-    engine = StrataEngine(Queue(), Queue(), Event(), Event())
+def _unloading_engine(monkeypatch, answers):
+    """A running engine whose server answers ``answers[path]`` -> (status, body)."""
+    status = Queue()
+    engine = StrataEngine(status, Queue(), Event(), Event())
     engine.config = _strata()
     engine.server_process = object()  # running
     calls: list = []
 
     def fake_request(method, path, payload=None, timeout=30.0):
         calls.append((method, path))
-        if path == "/is_sleeping":
-            return 200, {"is_sleeping": state["asleep"]}
-        return 200, {"n_saved": 100}
+        return answers[path]
 
-    state = {"asleep": False}
+    stopped: list = []
     monkeypatch.setattr(engine, "_request", fake_request)
-    monkeypatch.setattr(engine, "_stop_server", lambda: None)
+    monkeypatch.setattr(engine, "_stop_server", lambda: stopped.append(True))
+    return engine, status, calls, stopped
+
+
+def test_unload_saves_the_conversation_and_reports_it(checkout, monkeypatch):
+    engine, status, calls, _ = _unloading_engine(
+        monkeypatch,
+        {
+            "/is_sleeping": (200, {"is_sleeping": False}),
+            "/slots/0?action=save": (200, {"n_saved": 100}),
+        },
+    )
     engine.unload()
     assert ("POST", "/slots/0?action=save") in calls
+    report = status.get(timeout=5)
+    assert report["status"] == "unloaded"
+    assert report["slot_save_summary"] == {"saved": True, "tokens": 100}
 
-    calls.clear()
-    state["asleep"] = True
-    engine.config = _strata()
-    engine.server_process = object()
+
+def test_unload_while_asleep_keeps_the_save_made_before_the_sleep(checkout, monkeypatch):
+    engine, status, calls, _ = _unloading_engine(
+        monkeypatch, {"/is_sleeping": (200, {"is_sleeping": True})}
+    )
     engine.unload()
     assert ("POST", "/slots/0?action=save") not in calls  # a save would take the GPU back
+    summary = status.get(timeout=5)["slot_save_summary"]
+    assert summary["saved"] is False and summary["asleep"] is True
+
+
+def test_a_save_refused_for_ram_is_reported_and_the_unload_goes_ahead(checkout, monkeypatch):
+    # F-0067: what Strata answered on the 31 GB laptop for half the unloads
+    refusal = {"error": {"message": "not enough RAM to save the session", "code": 503}}
+    engine, status, _, stopped = _unloading_engine(
+        monkeypatch,
+        {"/is_sleeping": (200, {"is_sleeping": False}), "/slots/0?action=save": (503, refusal)},
+    )
+    engine.unload()
+    assert stopped == [True]  # the unload is what frees that RAM
+    summary = status.get(timeout=5)["slot_save_summary"]
+    assert summary == {
+        "saved": False,
+        "reason": "not enough RAM to save the session",
+        "http_status": 503,
+    }
 
 
 def test_endpoint_is_the_managed_loopback_server():
@@ -932,6 +1089,104 @@ def test_api_sleep_wake_and_status(control, monkeypatch):
     status = client.get("/inference/status").json()
     assert status["sleeping"] is True
     assert client.post("/inference/wake").json()["sleeping"] is False
+
+
+def test_strata_sleep_saves_the_conversation_first(control, monkeypatch):
+    calls, _ = control
+
+    async def fake_save(config):
+        calls.append("save")
+        return {"saved": True, "tokens": 4140}
+
+    monkeypatch.setattr(manager, "_strata_save_before_sleep", fake_save)
+    asyncio.run(manager.asleep())
+    assert calls == ["save", "POST /sleep"]  # once asleep, a save would wake it
+
+
+def test_a_failed_save_before_the_sleep_does_not_stop_it(control, monkeypatch):
+    calls, _ = control
+
+    async def fake_save(config):
+        return {"saved": False, "reason": "not enough RAM to save the session"}
+
+    monkeypatch.setattr(manager, "_strata_save_before_sleep", fake_save)
+    assert asyncio.run(manager.asleep())["sleeping"] is True
+    assert calls == ["POST /sleep"]
+
+
+def _save_server(monkeypatch, status_code, body):
+    """The save route of a Strata server; returns the requests it got."""
+    seen: list = []
+
+    def handler(request):
+        seen.append((request.url.path, request.url.query, json.loads(request.content)))
+        return httpx2.Response(status_code, json=body)
+
+    monkeypatch.setattr(
+        model_manager_module.httpx2,
+        "AsyncClient",
+        lambda timeout: _REAL_ASYNC_CLIENT(
+            transport=httpx2.MockTransport(handler), timeout=timeout
+        ),
+    )
+    return seen
+
+
+def test_the_save_before_the_sleep_uses_the_file_the_next_load_restores(monkeypatch):
+    monkeypatch.setattr(manager.inference_process, "strata_slot_file", "m.slot-0.bin")
+    seen = _save_server(monkeypatch, 200, {"n_saved": 4140})
+    saved = asyncio.run(manager._strata_save_before_sleep(_strata()))
+    assert saved == {"saved": True, "tokens": 4140}
+    assert seen == [("/slots/0", b"action=save", {"filename": "m.slot-0.bin"})]
+
+    _save_server(monkeypatch, 503, {"error": {"message": "not enough RAM to save the session"}})
+    refused = asyncio.run(manager._strata_save_before_sleep(_strata()))
+    assert refused["saved"] is False and refused["http_status"] == 503
+    assert refused["reason"] == "not enough RAM to save the session"
+
+    # no file reported (a worker from before this change): nothing is sent
+    monkeypatch.setattr(manager.inference_process, "strata_slot_file", None)
+    seen = _save_server(monkeypatch, 200, {})
+    assert asyncio.run(manager._strata_save_before_sleep(_strata()))["saved"] is False
+    assert seen == []
+
+
+@pytest.mark.parametrize("before", [True, False])
+def test_unload_while_asleep_reports_the_save_before_the_sleep(control, monkeypatch, before):
+    async def fake_save(config):
+        if before:
+            return {"saved": True, "tokens": 4140}
+        return {"saved": False, "reason": "not enough RAM to save the session"}
+
+    process = manager.inference_process
+    monkeypatch.setattr(manager, "_strata_save_before_sleep", fake_save)
+    monkeypatch.setattr(process, "get_status", lambda: {"loaded": True, "is_loading": False})
+    monkeypatch.setattr(manager, "_close_async_clients_best_effort", lambda: None)
+
+    def fake_unload():  # what the worker reports when it finds the engine asleep
+        process.last_slot_save = {"saved": False, "asleep": True, "reason": "asleep"}
+
+    monkeypatch.setattr(process, "unload_model", fake_unload)
+    monkeypatch.setattr(process, "last_slot_save", None, raising=False)
+    asyncio.run(manager.asleep())
+    result = manager.unload_model()
+    summary = result["slot_save_summary"]
+    assert summary["before_sleep"] is True and summary["saved"] is before
+    assert not manager.is_sleeping()
+
+
+def test_unload_reports_what_the_engine_saved(control, monkeypatch):
+    process = manager.inference_process
+    monkeypatch.setattr(process, "get_status", lambda: {"loaded": True, "is_loading": False})
+    monkeypatch.setattr(manager, "_close_async_clients_best_effort", lambda: None)
+    refused = {"saved": False, "reason": "not enough RAM to save the session", "http_status": 503}
+
+    def fake_unload():
+        process.last_slot_save = refused
+
+    monkeypatch.setattr(process, "unload_model", fake_unload)
+    monkeypatch.setattr(process, "last_slot_save", {"saved": True}, raising=False)  # stale
+    assert manager.unload_model()["slot_save_summary"] == refused
 
 
 def test_chat_is_503_while_asleep_without_auto_wake(control, monkeypatch):

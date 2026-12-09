@@ -113,7 +113,49 @@ def _has_weights(snapshot_path: str) -> bool:
     )
 
 
-def local_snapshot(repo_id: str, ignore_patterns: Optional[list] = None) -> Optional[str]:
+def model_ggufs(snapshot: str, prefer: str = "") -> list[Path]:
+    """The model files of a GGUF snapshot, without the speculative-decoding drafts.
+
+    A repo can carry more than one .gguf, and sorted()[0] picked `eagle3-...` -- a draft
+    model -- out of ggml-org/gpt-oss-20b-GGUF instead of gpt-oss itself (F-0062). Drafts
+    and projectors are dropped, and files whose name contains `prefer` come first.
+    """
+    skip = ("eagle", "draft", "mmproj")
+    files = [
+        f
+        for f in sorted(Path(snapshot).glob("*.gguf"))
+        if not any(word in f.name.lower() for word in skip)
+    ]
+    return sorted(files, key=lambda f: prefer.lower() not in f.name.lower())
+
+
+def _cached_snapshot_dir(repo_id: str, cache_dir: str) -> Optional[Path]:
+    """The snapshot directory ``refs/main`` points at, else the newest one; None if absent.
+
+    Reads the cache layout directly instead of asking huggingface_hub, because hub >= 1.31
+    refuses to resolve a snapshot that holds only some of a repo's files.
+    """
+    model_dir = Path(cache_dir) / ("models--" + repo_id.replace("/", "--"))
+    ref = model_dir / "refs" / "main"
+    try:
+        target = model_dir / "snapshots" / ref.read_text().strip()
+        if target.is_dir():
+            return target
+    except OSError:
+        pass
+    try:
+        snapshots = [d for d in (model_dir / "snapshots").iterdir() if d.is_dir()]
+    except OSError:
+        return None
+    return max(snapshots, key=lambda d: d.stat().st_mtime, default=None)
+
+
+def local_snapshot(
+    repo_id: str,
+    ignore_patterns: Optional[list] = None,
+    *,
+    allow_partial: bool = False,
+) -> Optional[str]:
     """Path to a complete local snapshot of ``repo_id``, or None when there isn't one.
 
     Resolves it the way the loader does -- ``snapshot_download(local_files_only=True)``,
@@ -144,6 +186,13 @@ def local_snapshot(repo_id: str, ignore_patterns: Optional[list] = None) -> Opti
     the repo-local cache. Otherwise the 15-70 GB checkpoints a developer already has
     under HF_HOME are invisible, and the smoke tests skip on the one machine that can
     actually run them -- which reads as "nothing to worry about".
+
+    ``allow_partial`` is for repos that publish alternatives rather than one model, such
+    as a GGUF repo with one file per quantisation: huggingface-hub >= 1.31 calls a
+    snapshot holding only one of them incomplete and ``snapshot_download`` refuses it, so
+    the test silently skipped (F-0057). With it, a snapshot directory that holds weights
+    is accepted as it is. Leave it off for sharded checkpoints, where a missing shard is
+    a real failure.
     """
     from huggingface_hub import snapshot_download
 
@@ -156,6 +205,10 @@ def local_snapshot(repo_id: str, ignore_patterns: Optional[list] = None) -> Opti
                 local_files_only=True,
             )
         except Exception:
+            if allow_partial:
+                partial = _cached_snapshot_dir(repo_id, cache_dir)
+                if partial is not None and _has_weights(str(partial)):
+                    return str(partial)
             continue  # nothing here resolves -- includes a dangling refs/<revision>
         if _has_weights(path):
             return path

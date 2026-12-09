@@ -63,6 +63,11 @@ EXIT_NOT_APPLICABLE = 3  # nothing to install here (no flashinfer, no CUDA torch
 
 PROVIDERS = frozenset(CAPABILITY_TO_PROVIDER.values())
 
+# CUDA versions FlashInfer publishes jit-cache wheels for, copied from FlashInfer 0.7.6.post1's
+# _SUPPORTED_JIT_CACHE_CUDA_VERSIONS. There is no cu132 index: torch 2.15 is cu132 only, and
+# asking flashinfer.ai/whl/cu132 for the pair failed, so every kernel compiled on first use.
+JIT_CACHE_CUDA_VERSIONS = ((12, 9), (13, 0), (13, 4))
+
 
 def log(message: str) -> None:
     """Print one prefixed line."""
@@ -82,6 +87,25 @@ def cuda_tag() -> str | None:
     torch_version = installed_version("torch")
     match = re.search(r"\+(cu\d+)$", torch_version or "")
     return match.group(1) if match else None
+
+
+def jit_cache_tag(torch_tag: str) -> str | None:
+    """
+    The jit-cache label to install for torch's CUDA label, or None when there is none.
+
+    FlashInfer's own rule (``flashinfer.__main__._resolve_jit_cache_cuda_version``): the newest
+    published CUDA version with the same major that is not newer than torch's. CUDA's minor
+    version compatibility is what lets cu130 kernels run under torch's cu132 runtime.
+    """
+    match = re.fullmatch(r"cu(\d+)(\d)", torch_tag)
+    if match is None:
+        return None
+    major, minor = int(match.group(1)), int(match.group(2))
+    candidates = [v for v in JIT_CACHE_CUDA_VERSIONS if v[0] == major and v <= (major, minor)]
+    if not candidates:
+        return None
+    best = max(candidates)
+    return f"cu{best[0]}{best[1]}"
 
 
 def gpu_capabilities() -> list[str]:
@@ -210,10 +234,16 @@ def main(argv: list[str] | None = None) -> int:
     if flashinfer_version is None:
         log("flashinfer-python is not installed; nothing to do")
         return EXIT_NOT_APPLICABLE
-    tag = cuda_tag()
-    if tag is None:
+    torch_tag = cuda_tag()
+    if torch_tag is None:
         log("this torch is not a CUDA build; there are no prebuilt kernels for it")
         return EXIT_NOT_APPLICABLE
+    tag = jit_cache_tag(torch_tag)
+    if tag is None:
+        log(
+            f"FlashInfer publishes no prebuilt kernels for {torch_tag}; they will compile on first use"
+        )
+        return EXIT_COMPILES
 
     override = args.arch or os.environ.get("TRUSTA_FLASHINFER_JIT_ARCH")
     try:

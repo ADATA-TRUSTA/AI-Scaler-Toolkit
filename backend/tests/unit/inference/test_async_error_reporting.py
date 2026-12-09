@@ -137,3 +137,30 @@ def test_an_unclassified_exception_records_nothing(monkeypatch):
     manager._record_async_error(RuntimeError("plain error with no payload"))
 
     assert manager.get_error_details() is None
+
+
+# --------------------------------------------------------------------------
+# The server's verdict on the request (F-0093)
+# --------------------------------------------------------------------------
+
+
+class _ServerSaid(Exception):
+    """Stands in for openai.APIStatusError, which carries the HTTP status."""
+
+    def __init__(self, status_code: int) -> None:
+        super().__init__(f"Error code: {status_code}")
+        self.status_code = status_code
+
+
+@pytest.mark.parametrize("status", [400, 413, 422])
+def test_a_refused_request_keeps_the_servers_status(status):
+    assert _as_runtime_error(_ServerSaid(status)).upstream_status == status
+
+
+@pytest.mark.parametrize("status", [401, 404, 500, 503])
+def test_other_statuses_are_the_services_problem(status):
+    assert _as_runtime_error(_ServerSaid(status)).upstream_status is None
+
+
+def test_a_transport_error_has_no_status():
+    assert _as_runtime_error(OSError("connection reset")).upstream_status is None

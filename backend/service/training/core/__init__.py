@@ -24,6 +24,7 @@ if TYPE_CHECKING:
     from .model_loader import ModelLoader, dataset_has_images, select_processing_class
     from .model_saver import save_training_results
     from .pipeline import TrainingComponents, build_training_components
+    from .rank_gpu_memory import read_peer_gpu_memory, start_rank_gpu_memory_reporter
     from .strategies import CausalLMStrategy, SFTStrategy, StrategyFactory, TrainingStrategy
     from .training_events import PHASE_LABELS, TERMINAL_PHASES, EventType, Phase, phase_to_status
 
@@ -56,6 +57,8 @@ __all__ = [
     "job_log_dir",
     "events_file",
     "is_terminal_event",
+    "read_peer_gpu_memory",
+    "start_rank_gpu_memory_reporter",
 ]
 
 
@@ -79,6 +82,8 @@ _EXPORT_MODULES = {
     "save_training_results": ".model_saver",
     "TrainingComponents": ".pipeline",
     "build_training_components": ".pipeline",
+    "read_peer_gpu_memory": ".rank_gpu_memory",
+    "start_rank_gpu_memory_reporter": ".rank_gpu_memory",
     "CausalLMStrategy": ".strategies",
     "SFTStrategy": ".strategies",
     "StrategyFactory": ".strategies",

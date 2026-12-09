@@ -20,9 +20,11 @@ from .utils.path_safety import is_protected_system_path
 logger = configure_logging(__name__)
 
 
-def resolve_model_files_path(model_info: dict[str, Any]) -> str | None:
+def resolve_model_files_path(model_info: dict[str, Any], log: bool = True) -> str | None:
     """
     The path on disk holding this model, or None if the entry does not name one.
+
+    ``log=False`` is for the disk-usage probe, which resolves every entry on each poll.
 
     For a model living in the Hugging Face cache the answer is the repository
     directory rather than the snapshot inside it: the snapshot is a directory of
@@ -38,7 +40,8 @@ def resolve_model_files_path(model_info: dict[str, Any]) -> str | None:
                 return raw_path
             while len(current.parts) > 1:
                 if current.name.startswith("models--"):
-                    logger.info(f"Detected HF cache, expanding deletion path to: {current}")
+                    if log:
+                        logger.info(f"Detected HF cache, expanding deletion path to: {current}")
                     return str(current)
                 current = current.parent
         except Exception as e:
@@ -59,7 +62,10 @@ def resolve_model_files_path(model_info: dict[str, Any]) -> str | None:
                 # HF cache directory naming convention: models--Org--Repo
                 potential_path = Path(hf_home) / ("models--" + hf_id.replace("/", "--"))
                 if potential_path.exists():
-                    logger.info(f"No local_path found, using default HF cache: {potential_path}")
+                    if log:
+                        logger.info(
+                            f"No local_path found, using default HF cache: {potential_path}"
+                        )
                     return str(potential_path)
             except Exception as e:
                 logger.warning(f"Error inferring default HF cache path: {e}")

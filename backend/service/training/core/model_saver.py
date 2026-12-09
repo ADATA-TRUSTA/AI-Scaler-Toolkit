@@ -126,11 +126,12 @@ def save_training_results(
                 "method": config.method.value,
                 "output_dir": str(config.output_dir),
             }
-            from ...settings import PROJECT_ROOT
+            from ...model_registry import config_dir
 
             # Anchored to the project root: this was cwd-relative, so a worker
             # started from anywhere else wrote the marker into a stray directory.
-            cfg_dir = PROJECT_ROOT / "service" / "configs"
+            # The same directory as the registry, which reads this marker back.
+            cfg_dir = config_dir()
             cfg_dir.mkdir(parents=True, exist_ok=True)
             info_path = cfg_dir / "last_finetuned_model.json"
             info_path.write_text(

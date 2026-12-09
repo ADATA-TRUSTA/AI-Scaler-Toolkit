@@ -1,5 +1,6 @@
 """llama-server engine: manages a llama.cpp OpenAI-compatible server subprocess."""
 
+import functools
 import glob
 import json
 import os
@@ -53,6 +54,66 @@ def normalize_llama_model_meta(meta: dict[str, Any]) -> dict[str, int]:
         if value > 0:
             normalized[field] = int(value)
     return normalized
+
+
+# llama.cpp v1.0 replaced --no-mmap and --mlock with --load-mode, and b12977 refuses the old
+# spellings ("error: invalid argument: --no-mmap"), so the server exits before it loads.
+# Saved configs, the frontend's example arguments and older guides still carry them, so they
+# are rewritten for a binary that has --load-mode. A binary without it (LLAMA_SERVER_BINARY
+# pointing at an older build) still takes the old flags and gets them unchanged.
+_LEGACY_LOAD_FLAGS = ("--no-mmap", "--mlock")
+
+
+@functools.lru_cache(maxsize=8)
+def _binary_has_load_mode(binary: str, _mtime: float) -> bool:
+    """Whether this llama-server lists --load-mode in its help (cached per binary and mtime)."""
+    # A unified `llama` lists only its subcommands under --help; the server's options are
+    # under `serve --help`.
+    unified = "server" not in os.path.basename(binary).lower()
+    probe = [binary, "serve", "--help"] if unified else [binary, "--help"]
+    try:
+        result = subprocess.run(probe, capture_output=True, text=True, timeout=30)
+    except Exception as exc:  # noqa: BLE001 - an unreadable help means "treat it as an older build"
+        logger.warning(
+            f"[LlamaServer] Could not read {binary} --help, keeping the flags as given: {exc}"
+        )
+        return False
+    return "--load-mode" in (result.stdout or "") + (result.stderr or "")
+
+
+def binary_has_load_mode(binary: str) -> bool:
+    """Whether ``binary`` takes --load-mode (llama.cpp v1.0+) instead of --no-mmap / --mlock."""
+    try:
+        mtime = os.path.getmtime(binary)
+    except OSError:
+        return False
+    return _binary_has_load_mode(binary, mtime)
+
+
+def translate_legacy_load_flags(args: list[str], has_load_mode: bool) -> list[str]:
+    """
+    Rewrite --no-mmap / --mlock as the --load-mode a v1.0+ llama-server takes.
+
+    Old default mmap plus --mlock is ``mmap+mlock``; --no-mmap alone is ``none``; both are
+    ``mlock``. An explicit --load-mode in ``args`` wins and the old flags are only dropped.
+    """
+    if not has_load_mode or not any(arg in _LEGACY_LOAD_FLAGS for arg in args):
+        return args
+    kept = [arg for arg in args if arg not in _LEGACY_LOAD_FLAGS]
+    explicit = any(arg in ("--load-mode", "-lm") or arg.startswith("--load-mode=") for arg in kept)
+    no_mmap, mlock = "--no-mmap" in args, "--mlock" in args
+    if explicit:
+        logger.warning(
+            "[LlamaServer] Dropped --no-mmap/--mlock: this llama-server takes --load-mode, "
+            "which the arguments already set"
+        )
+        return kept
+    mode = "mlock" if no_mmap and mlock else "none" if no_mmap else "mmap+mlock"
+    logger.warning(
+        f"[LlamaServer] This llama-server has no --no-mmap/--mlock; passing --load-mode {mode} "
+        "instead"
+    )
+    return [*kept, "--load-mode", mode]
 
 
 def resolve_local_model_path(raw_path: str | None, *, prefer_hf_home: bool = True) -> str:
@@ -242,6 +303,51 @@ class LlamaServerEngine(BaseEngine):
 
     def _build_openai_base_url(self) -> str:
         return f"{self.base_url}/v1"
+
+    def _offload_target_is_intel_igpu(self) -> bool:
+        """
+        True when the GPU llama-server will offload to is an Intel integrated GPU.
+
+        A pinned ``llama_server_device`` must resolve to exactly one adapter. Unpinned,
+        llama.cpp picks for itself, so only a machine whose every GPU is an integrated
+        Intel one counts; with a discrete card present the answer is False.
+        """
+        try:
+            from ...utils.system_monitor import system_monitor
+            from ..gguf_estimator import GgufMemoryEstimator
+
+            resource = system_monitor.get_gpu_resource("usage")
+            gpus = (
+                list(resource.gpus)
+                if getattr(resource, "available", False) and resource.gpus
+                else []
+            )
+            readable = [
+                (
+                    g.name,
+                    g.free_gb or 0.0,
+                    bool(getattr(g, "is_integrated", False)),
+                    getattr(g, "vendor", None),
+                )
+                for g in gpus
+            ]
+            if not readable:
+                return False
+            device = self.config.llama_server_device if self.config else None
+            if device:
+                binary = self.config.llama_server_binary if self.config else None
+                target = GgufMemoryEstimator._pick_pinned_device(
+                    device,
+                    readable,
+                    GgufMemoryEstimator._listing_for(device, binary),
+                )
+                return bool(target and target[2] and target[3] == "intel")
+            return all(r[2] and r[3] == "intel" for r in readable)
+        except Exception as e:
+            logger.warning(
+                f"[LlamaServer] Could not tell whether the offload target is an Intel iGPU: {e}"
+            )
+            return False
 
     def _discover_mmproj_file(self, model_file: str, extra_args: list[str]) -> str:
         """Auto-discover the matching multimodal projector file."""
@@ -1039,6 +1145,7 @@ class LlamaServerEngine(BaseEngine):
             cmd.extend(["--device", self.config.llama_server_device])
 
         extra_args = [str(x) for x in (self.config.llama_server_extra_args or []) if str(x).strip()]
+        extra_args = translate_legacy_load_flags(extra_args, binary_has_load_mode(binary))
         has_slot_save_path_arg = any(arg == "--slot-save-path" for arg in extra_args)
 
         if not has_slot_save_path_arg:
@@ -1063,6 +1170,20 @@ class LlamaServerEngine(BaseEngine):
         # via extra_args (a later --no-jinja would win anyway).
         if not any(arg in ("--jinja", "--no-jinja") for arg in extra_args):
             cmd.append("--jinja")
+
+        # F-0095: on an Intel integrated GPU, llama.cpp puts the experts kept on the
+        # CPU (-ncmoe) into its Vulkan_Host buffer, which on shared memory is GPU
+        # memory too, so -ncmoe saved nothing (GPUActive 23.4 GB against 13.2 GB
+        # estimated). --no-host keeps them in ordinary memory and --no-repack avoids a
+        # second copy. Added only when the offload target is known to be an Intel iGPU
+        # and the user has not written the flag themselves.
+        if n_cpu_moe > 0 and self._offload_target_is_intel_igpu():
+            added = [f for f in ("--no-host", "--no-repack") if f not in extra_args]
+            if added:
+                cmd.extend(added)
+                logger.info(
+                    f"[LlamaServer] Intel iGPU with -ncmoe {n_cpu_moe}: added {' '.join(added)}"
+                )
 
         if extra_args:
             cmd.extend(extra_args)

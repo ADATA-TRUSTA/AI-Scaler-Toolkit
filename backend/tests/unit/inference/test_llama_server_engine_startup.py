@@ -533,3 +533,173 @@ def test_start_reports_the_server_so_the_api_can_stop_it_if_the_worker_dies(monk
     assert report["create_time"] == process_identity(os.getpid())
     # started in the worker's own session, so only its process tree is stopped
     assert report["own_session"] is False
+
+
+# --- F-0095: experts on the CPU must not become GPU memory on an Intel iGPU -----------
+
+
+class _Gpu:
+    def __init__(self, name, vendor, integrated, free_gb=10.0):
+        self.name, self.vendor, self.is_integrated, self.free_gb = name, vendor, integrated, free_gb
+
+
+def _fake_monitor(monkeypatch, gpus):
+    from service.utils import system_monitor as sm
+
+    class _Res:
+        available = bool(gpus)
+
+    _Res.gpus = gpus
+    monkeypatch.setattr(sm.system_monitor, "get_gpu_resource", lambda *_a, **_k: _Res)
+
+
+def _moe_cmd(monkeypatch, *, n_cpu_moe=19, device=None, extra=None):
+    captured = {}
+    _patch_fs_and_popen(monkeypatch, captured)
+    engine = LlamaServerEngine(Queue(), Queue(), Event(), Event())
+    engine.config = InferenceConfig(
+        model_name="demo-model",
+        model_path="/tmp/model.gguf",
+        engine="llama_server",
+        llama_server_binary="/tmp/llama-server",
+        llama_server_port=8080,
+        n_cpu_moe=n_cpu_moe,
+        llama_server_device=device,
+        llama_server_extra_args=extra or [],
+    )
+    engine._start_managed_server()
+    return captured["cmd"]
+
+
+IGPU = _Gpu("Intel(R) Arc(TM) B390 Graphics", "intel", True)
+ARC = _Gpu("Intel(R) Arc(TM) Pro B60", "intel", False)
+RTX = _Gpu("NVIDIA GeForce RTX 5060 Ti", "nvidia", False)
+
+
+def test_intel_igpu_with_ncmoe_gets_no_host_and_no_repack(monkeypatch):
+    _fake_monitor(monkeypatch, [IGPU])
+    cmd = _moe_cmd(monkeypatch)
+    assert "--no-host" in cmd and "--no-repack" in cmd
+
+
+def test_pinned_intel_igpu_next_to_a_discrete_card(monkeypatch):
+    _fake_monitor(monkeypatch, [RTX, IGPU])
+    cmd = _moe_cmd(monkeypatch, device="SYCL0")
+    assert "--no-host" in cmd and "--no-repack" in cmd
+
+
+def test_discrete_target_is_left_alone(monkeypatch):
+    for gpus, device in (([RTX, IGPU], None), ([ARC], None), ([RTX, IGPU], "CUDA0")):
+        _fake_monitor(monkeypatch, gpus)
+        cmd = _moe_cmd(monkeypatch, device=device)
+        assert "--no-host" not in cmd and "--no-repack" not in cmd, (gpus, device)
+
+
+def test_no_flags_without_ncmoe(monkeypatch):
+    _fake_monitor(monkeypatch, [IGPU])
+    cmd = _moe_cmd(monkeypatch, n_cpu_moe=0)
+    assert "--no-host" not in cmd and "--no-repack" not in cmd
+
+
+def test_flags_the_user_wrote_are_not_repeated(monkeypatch):
+    _fake_monitor(monkeypatch, [IGPU])
+    cmd = _moe_cmd(monkeypatch, extra=["--no-host"])
+    assert cmd.count("--no-host") == 1
+    assert cmd.count("--no-repack") == 1
+
+
+def test_unreadable_hardware_adds_nothing(monkeypatch):
+    from service.utils import system_monitor as sm
+
+    def _boom(*_a, **_k):
+        raise RuntimeError("no monitor")
+
+    monkeypatch.setattr(sm.system_monitor, "get_gpu_resource", _boom)
+    cmd = _moe_cmd(monkeypatch)
+    assert "--no-host" not in cmd
+
+
+# --- llama.cpp v1.0 replaced --no-mmap / --mlock with --load-mode --------------------------
+
+
+def test_legacy_load_flags_become_load_mode_on_a_v1_binary():
+    from service.inference.engines.llama_server_engine import translate_legacy_load_flags
+
+    assert translate_legacy_load_flags(["--no-mmap", "-ctk", "q8_0"], True) == [
+        "-ctk",
+        "q8_0",
+        "--load-mode",
+        "none",
+    ]
+    assert translate_legacy_load_flags(["--mlock"], True) == ["--load-mode", "mmap+mlock"]
+    assert translate_legacy_load_flags(["--mlock", "--no-mmap"], True) == ["--load-mode", "mlock"]
+
+
+def test_legacy_load_flags_stay_for_an_older_binary():
+    from service.inference.engines.llama_server_engine import translate_legacy_load_flags
+
+    args = ["--no-mmap", "--mlock"]
+    assert translate_legacy_load_flags(args, False) == args
+
+
+def test_an_explicit_load_mode_wins_over_legacy_flags():
+    from service.inference.engines.llama_server_engine import translate_legacy_load_flags
+
+    assert translate_legacy_load_flags(["--load-mode", "dio", "--no-mmap"], True) == [
+        "--load-mode",
+        "dio",
+    ]
+
+
+def test_managed_server_rewrites_no_mmap_for_a_v1_binary(monkeypatch):
+    """A saved config with --no-mmap must still start on b12977, which rejects the flag."""
+    mod = "service.inference.engines.llama_server_engine"
+    monkeypatch.setattr(f"{mod}.binary_has_load_mode", lambda _b: True)
+    cmd = _moe_cmd(monkeypatch, n_cpu_moe=0, extra=["--no-mmap"])
+    assert "--no-mmap" not in cmd
+    idx = cmd.index("--load-mode")
+    assert cmd[idx + 1] == "none"
+
+
+def test_binary_has_load_mode_reads_the_help(monkeypatch, tmp_path):
+    from service.inference.engines import llama_server_engine as eng
+
+    binary = tmp_path / "llama-server"
+    binary.write_text("")
+
+    class _Result:
+        def __init__(self, out):
+            self.stdout, self.stderr = out, ""
+
+    eng._binary_has_load_mode.cache_clear()
+    monkeypatch.setattr(
+        eng.subprocess, "run", lambda *_a, **_k: _Result("-lm,   --load-mode MODE   model loading")
+    )
+    assert eng.binary_has_load_mode(str(binary)) is True
+    eng._binary_has_load_mode.cache_clear()
+    monkeypatch.setattr(eng.subprocess, "run", lambda *_a, **_k: _Result("--no-mmap  --mlock"))
+    assert eng.binary_has_load_mode(str(binary)) is False
+    eng._binary_has_load_mode.cache_clear()
+    assert eng.binary_has_load_mode(str(tmp_path / "missing")) is False
+
+
+def test_binary_has_load_mode_asks_a_unified_llama_for_its_serve_help(monkeypatch, tmp_path):
+    """A unified `llama` lists server options only under `serve --help`."""
+    from service.inference.engines import llama_server_engine as eng
+
+    binary = tmp_path / "llama"
+    binary.write_text("")
+    seen: list[list[str]] = []
+
+    class _Result:
+        stdout, stderr = "-lm,   --load-mode MODE", ""
+
+    def _run(cmd, **_k):
+        seen.append(cmd)
+        return _Result()
+
+    eng._binary_has_load_mode.cache_clear()
+    monkeypatch.setattr(eng.subprocess, "run", _run)
+    assert eng.binary_has_load_mode(str(binary)) is True
+    assert seen == [[str(binary), "serve", "--help"]]
+    eng._binary_has_load_mode.cache_clear()

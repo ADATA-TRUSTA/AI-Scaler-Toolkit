@@ -197,18 +197,20 @@ def test_vllm_payload_keeps_repetition_penalty_name():
     assert "repeat_penalty" not in extra_body
 
 
-# --------------------------- Qwen thinking tag injection ---------------------------
-# _apply_thinking_tag appends ' /no_think' (or ' /think') to the last user message
-# for Qwen models.
-def test_qwen_no_think_tag_appended_to_last_user_message():
+# --------------------------- Qwen thinking toggle ---------------------------
+# dev appended ' /no_think' (or ' /think') to the last user message for Qwen. That
+# was dropped on purpose: it broke prefix reuse on the next turn, and every server
+# engine already honours chat_template_kwargs.enable_thinking.
+def test_qwen_thinking_off_goes_through_template_kwargs_not_message_text():
     client = _server_client(
         InferenceEngine.LLAMA_SERVER, lambda kw: _completion(), model="Qwen3-4B-Instruct"
     )
     asyncio.run(
         client.generate([{"role": "user", "content": "hello"}], {"enable_thinking": False})
     )
-    messages = client.client.captured[0]["messages"]
-    assert str(messages[-1]["content"]).rstrip().endswith("/no_think")
+    captured = client.client.captured[0]
+    assert captured["messages"][-1]["content"] == "hello"
+    assert captured["extra_body"]["chat_template_kwargs"]["enable_thinking"] is False
 
 
 # --------------------------- client caching / close lifecycle ---------------------------

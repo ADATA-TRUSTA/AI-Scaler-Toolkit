@@ -52,9 +52,12 @@ from service.training.core import (  # noqa: E402
     build_resource_snapshot,
     build_training_components,
     log_mem,
+    read_peer_gpu_memory,
     save_training_results,
     start_memory_sampler,
+    start_rank_gpu_memory_reporter,
 )
+from service.training.core.rank_gpu_memory import STALE_AFTER_INTERVALS  # noqa: E402
 from service.utils.token_utils import load_hf_token  # noqa: E402
 
 logger = configure_logging(__name__)
@@ -78,6 +81,12 @@ def main() -> None:
         default=None,
         help="Already-resolved DeepSpeed config path (handled by launcher)",
     )
+    parser.add_argument(
+        "--rank-gpu-mem-dir",
+        dest="rank_gpu_mem_dir",
+        default=None,
+        help="Directory where ranks other than 0 report their GPU memory to rank 0",
+    )
     # DeepSpeed may inject additional args; ignore them.
     args, _ = parser.parse_known_args()
 
@@ -86,6 +95,7 @@ def main() -> None:
     training_config = TrainingConfig(**cfg_dict)
     session_id = args.session_id
     ds_config_path: str | None = args.ds_config
+    rank_gpu_mem_dir = Path(args.rank_gpu_mem_dir) if args.rank_gpu_mem_dir else None
 
     # Redis: optional, used for (a) terminal-state backup and (b) metrics history.
     redis_client = None
@@ -166,6 +176,8 @@ def main() -> None:
     # GPU/DRAM/SSD feedback during the load phase. Emitted as resource events
     # that the parent worker persists to events.jsonl.
     _sampler = (None, None)
+    _rank_reporter = (None, None)
+    _sample_interval = float(os.getenv("TRAINING_MEM_SAMPLE_INTERVAL", "5.0"))
 
     try:
         _push_status({"status": "initializing"})
@@ -174,12 +186,27 @@ def main() -> None:
 
             def _on_mem_sample(probe: dict) -> None:
                 try:
-                    _emit_event("resource", data=build_resource_snapshot(training_config, probe))
+                    peers = (
+                        read_peer_gpu_memory(
+                            rank_gpu_mem_dir,
+                            _RANK,
+                            max_age_s=STALE_AFTER_INTERVALS * _sample_interval,
+                        )
+                        if rank_gpu_mem_dir is not None
+                        else None
+                    )
+                    _emit_event(
+                        "resource",
+                        data=build_resource_snapshot(training_config, probe, peers),
+                    )
                 except Exception:
                     pass
 
-            _sample_interval = float(os.getenv("TRAINING_MEM_SAMPLE_INTERVAL", "5.0"))
             _sampler = start_memory_sampler(interval=_sample_interval, on_sample=_on_mem_sample)
+        elif rank_gpu_mem_dir is not None:
+            _rank_reporter = start_rank_gpu_memory_reporter(
+                rank_gpu_mem_dir, _RANK, interval=_sample_interval
+            )
 
         # The shared setup sequence -- same one training_process.py runs for a
         # single GPU. This used to be hand-duplicated here and drifted: image
@@ -386,14 +413,14 @@ def main() -> None:
         sys.exit(1)
 
     finally:
-        _s_thread, _s_stop = _sampler
-        if _s_stop is not None:
-            try:
-                _s_stop.set()
-                assert _s_thread is not None  # sampler returns thread+stop together  # noqa: S101
-                _s_thread.join(timeout=5.0)
-            except Exception:
-                pass
+        for _s_thread, _s_stop in (_sampler, _rank_reporter):
+            if _s_stop is not None:
+                try:
+                    _s_stop.set()
+                    assert _s_thread is not None  # started as a thread+stop pair  # noqa: S101
+                    _s_thread.join(timeout=5.0)
+                except Exception:
+                    pass
 
 
 if __name__ == "__main__":

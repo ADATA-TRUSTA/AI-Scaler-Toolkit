@@ -20,6 +20,8 @@ ERROR_PORT_BUSY = "port_busy"
 ERROR_MODEL_NOT_FOUND = "model_not_found"
 ERROR_CUDA_MISMATCH = "cuda_mismatch"
 ERROR_GPU_FAULT = "gpu_fault"
+# The NVIDIA driver is older than the CUDA version vLLM's kernels were built with.
+ERROR_DRIVER_TOO_OLD = "driver_too_old"
 ERROR_SHARED_LIBRARY_MISSING = "shared_library_missing"
 # A compiler vLLM or torch.compile needs at startup is not on the machine.
 ERROR_TOOLCHAIN_MISSING = "toolchain_missing"
@@ -128,6 +130,17 @@ _RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             "huggingfaceh4 is not a valid model identifier",
             "could not locate config.json",
             "repository not found",
+        ),
+    ),
+    (
+        # Before gpu_fault: the vLLM nightly AST pins ships kernels built with CUDA 13.2,
+        # and a driver that only supports 13.0 (580.x) refuses their PTX on the first
+        # attention call. The model loads fine first, so without this rule it read as
+        # an unknown runtime failure; the remedy is a driver update, not a reset.
+        ERROR_DRIVER_TOO_OLD,
+        (
+            "ptx was compiled with an unsupported toolchain",
+            "cudaerrorunsupportedptxversion",
         ),
     ),
     (
@@ -340,6 +353,10 @@ def _build_summary(category: str, important_tail: list[str], tail: list[str]) ->
         ERROR_MODEL_NOT_FOUND: "model artifact not found",
         ERROR_CUDA_MISMATCH: "CUDA / GPU capability mismatch",
         ERROR_GPU_FAULT: "GPU fault (hardware or driver), not a build mismatch",
+        ERROR_DRIVER_TOO_OLD: (
+            "the NVIDIA driver is too old for this vLLM build; install a driver that "
+            "supports CUDA 13.2 or newer (R595+)"
+        ),
         ERROR_SHARED_LIBRARY_MISSING: "missing CUDA shared library runtime",
         ERROR_TOOLCHAIN_MISSING: "a GPU compiler vLLM needs is missing (Intel: install intel-ocloc)",
         ERROR_JIT_BUILD: (

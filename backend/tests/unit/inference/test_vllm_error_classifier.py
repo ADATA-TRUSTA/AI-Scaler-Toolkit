@@ -17,6 +17,7 @@ from service.inference.engines.vllm_error_classifier import (
     ERROR_PORT_BUSY,
     ERROR_MODEL_NOT_FOUND,
     ERROR_CUDA_MISMATCH,
+    ERROR_DRIVER_TOO_OLD,
     ERROR_GPU_FAULT,
     ERROR_JIT_BUILD,
     ERROR_SHARED_LIBRARY_MISSING,
@@ -469,3 +470,21 @@ def test_report_defaults():
     assert report.tail_lines == []
     # No summary and nothing else -> the hard-coded fallback string.
     assert report.to_text() == "No recent vLLM stderr logs found."
+
+
+# The vLLM nightly ships kernels built with CUDA 13.2. On driver 580.x (CUDA 13.0) the
+# model loaded and the first attention call failed with these lines, which used to
+# classify as unknown. Text copied from that run.
+@pytest.mark.parametrize(
+    "line",
+    [
+        "(EngineCore pid=189269) ERROR 12-07 16:40:24 [core.py:1827] RuntimeError: CUDA error: "
+        "the provided PTX was compiled with an unsupported toolchain.",
+        "Search for `cudaErrorUnsupportedPtxVersion' in "
+        "https://docs.nvidia.com/cuda/cuda-runtime-api/group__CUDART__TYPES.html",
+    ],
+)
+def test_a_driver_older_than_the_build_is_reported_as_such(line):
+    report = classify_stderr([line])
+    assert report.category == ERROR_DRIVER_TOO_OLD
+    assert "CUDA 13.2" in report.summary

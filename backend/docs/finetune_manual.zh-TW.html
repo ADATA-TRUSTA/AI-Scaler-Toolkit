@@ -309,7 +309,7 @@
                 OutputDir -- "7. 註冊" --> MR["ModelRegistry"]
                 MR --> Registry[("models_registry.json")]
 
-                Worker -- "num_gpus &gt; 1" --> DS["deepspeed --num_gpus=N<br/>training_script.py"]
+                Worker -- "num_gpus &gt; 1" --> DS["deepspeed --include localhost:GPUs<br/>training_script.py"]
 
                 Worker == "結構化事件" ==> JL["JobLogWriter"]
                 JL --> EV[("LOG_DIR/training/JOB_ID/<br/>events.jsonl · training.log · meta.json")]
@@ -920,6 +920,9 @@ for log in history["logs"]:
                 <strong>Intel XPU：</strong> Intel GPU 不支援 DeepSpeed，包含 <code>use_deepspeed</code> 與多 GPU 訓練（<code>num_gpus</code> &gt; 1，透過 DeepSpeed 啟動）；後端會在訓練開始前直接回傳 501 拒絕。在 Intel GPU 上請關閉 DeepSpeed，以單張 GPU 進行 fine-tune。
             </div>
 
+            <h3>選擇 GPU</h3>
+            <p><code>gpu_indexes</code> 以 <code>GET /system/resources</code> 給的編號指定要訓練的顯示卡，與 <code>POST /inference/load_model</code> 相同；<code>num_gpus</code> 會由它推得，給了不同的 <code>num_gpus</code> 會回 400。未指定時，使用服務可用的前 <code>num_gpus</code> 張 NVIDIA 卡。若服務以 <code>CUDA_VISIBLE_DEVICES</code> 啟動，兩種方式都受它限制：選到被隱藏的卡，或要求的 GPU 數超過可見數量，會在訓練開始前回 400。多張卡訓練需要 NVIDIA GPU。</p>
+
             <h3>四種內建 Profile</h3>
             <table>
                 <thead>
@@ -992,7 +995,7 @@ MASTER_ADDR=127.0.0.1
 MASTER_PORT=29500
 DS_SKIP_CUDA_CHECK=1          # 跳過 CUDA 版本檢查
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True  # 減少記憶體碎片
-CUDA_VISIBLE_DEVICES=0        # 強制使用 GPU 0（防止多 GPU PEFT 問題）</code></pre>
+CUDA_VISIBLE_DEVICES=&lt;單張 GPU&gt; # 指定的 GPU，否則為服務可用的第一張（防止多 GPU PEFT 問題）</code></pre>
         </section>
 
         <!-- ================================================================ -->
@@ -1085,7 +1088,7 @@ CUDA_VISIBLE_DEVICES=0        # 強制使用 GPU 0（防止多 GPU PEFT 問題�
             <div class="card">
                 <h3>❌ Training Error: RuntimeError / CUBLAS_STATUS_ALLOC_FAILED</h3>
                 <p><strong>原因:</strong> 多 GPU 環境下 PEFT 的設備分配問題。</p>
-                <p><strong>解決方案:</strong> Worker Process 已自動設定 <code>CUDA_VISIBLE_DEVICES=0</code>，確保只使用 GPU 0。若使用多 GPU，需改用 DeepSpeed 分散式訓練。</p>
+                <p><strong>解決方案:</strong> Worker Process 已自動將 <code>CUDA_VISIBLE_DEVICES</code> 設為單張 GPU，確保只使用該張卡。若使用多 GPU，需改用 DeepSpeed 分散式訓練。</p>
             </div>
 
             <div class="card">

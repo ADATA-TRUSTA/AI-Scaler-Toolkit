@@ -258,6 +258,19 @@ def parse_llama_server_args(args: str | list[str]) -> dict[str, Any]:
             warnings.append(_NOTE_FLAGS[flag])
             continue
 
+        if flag in ("-lm", "--load-mode"):
+            # llama.cpp v1.0's spelling of --no-mmap / --mlock (none, mmap, mlock, mmap+mlock, dio)
+            if raw is None:
+                warnings.append(f"{flag} was given without a value and was ignored.")
+                continue
+            index += 1
+            modes = set(raw.lower().split("+"))
+            if "mlock" in modes:
+                warnings.append(_NOTE_FLAGS["--mlock"])
+            if "mmap" not in modes and modes & {"none", "mlock", "dio"}:
+                warnings.append(_NOTE_FLAGS["--no-mmap"])
+            continue
+
         if flag in _BOOL_FLAGS:
             key, value = _BOOL_FLAGS[flag]
             settings[key] = value
@@ -573,6 +586,7 @@ class GgufMemoryEstimator:
                 key_len, value_len = info.kv_dims_at(il)
                 cells = n_swa_cells if info.is_swa(il) else n_ctx_pad
                 layer_kv = cells * heads_kv * (key_len * bpe_k + value_len * bpe_v)
+                layer_kv += cells * info.indexer_k_rows_at(il) * bpe_k
             per_layer_kv.append(layer_kv)
             device = slot_devices.get(il)
             if device is None or no_kv_offload:
@@ -1148,7 +1162,9 @@ class GgufMemoryEstimator:
 
     # --device values are backend-prefixed, e.g. CUDA0 / Vulkan1 / SYCL0. The
     # prefix narrows the vendor; Vulkan does not, because it enumerates whatever
-    # it can see. Unmapped prefixes fall through and are reported, never guessed.
+    # it can see. Unmapped prefixes fall through and are reported, never guessed --
+    # unless the binary's own device list is at hand (``listing``), which says what
+    # each id is: then it is read, not guessed. See _pick_from_listing.
     _DEVICE_VENDOR_PREFIXES = {
         "cuda": "nvidia",
         "hip": "amd",
@@ -1160,7 +1176,10 @@ class GgufMemoryEstimator:
 
     @classmethod
     def _pick_pinned_device(
-        cls, device: str, readable: list[tuple[str, float, bool, str | None]]
+        cls,
+        device: str,
+        readable: list[tuple[str, float, bool, str | None]],
+        listing: list[Any] | None = None,
     ) -> tuple[str, float, bool, str | None] | None:
         """
         Resolve a --device string to one measured adapter, or None if unsure.
@@ -1176,6 +1195,8 @@ class GgufMemoryEstimator:
             return None
         prefix, idx = m.group(1).lower(), m.group(2)
         vendor = cls._DEVICE_VENDOR_PREFIXES.get(prefix)
+        if vendor is None and listing:
+            return cls._pick_from_listing(device, readable, listing)
         pool = [d for d in readable if vendor is None or d[3] == vendor]
         if not pool:
             return None
@@ -1189,12 +1210,85 @@ class GgufMemoryEstimator:
         return None
 
     @staticmethod
+    def _adapter_key(name: str) -> str:
+        """
+        An adapter's name with the trademark marks and punctuation taken out, for comparing
+        what the system reports with what llama.cpp reports: "Intel(R) Arc(TM) B580 Graphics"
+        and "Intel Arc B580 Graphics" are one card."""
+        cleaned = re.sub(r"\((?:r|tm)\)", " ", name.lower())
+        return " ".join(re.sub(r"[^a-z0-9]+", " ", cleaned).split())
+
+    @classmethod
+    def _pick_from_listing(
+        cls,
+        device: str,
+        readable: list[tuple[str, float, bool, str | None]],
+        listing: list[Any],
+    ) -> tuple[str, float, bool, str | None] | None:
+        """
+        Resolve a device id the prefix cannot narrow (Vulkan's) with the binary's own list.
+
+        ``listing`` is what ``llama-server --list-devices`` printed (see llama_devices.py): an
+        id, the adapter's name and its vendor. A Vulkan build numbers every adapter it can see,
+        NVIDIA's included, in the loader's order, so "Vulkan1" says nothing until it is looked
+        up. Matched by name first, since a name that names exactly one measured adapter settles
+        it; failing that by vendor and position, which only counts when the system and the
+        binary see the same number of that vendor's adapters. Anything less is None: sizing a
+        load against the wrong card is worse than saying the budget is unknown.
+        """
+        wanted = device.strip().lower()
+        entry = next((d for d in listing if str(d.id).lower() == wanted), None)
+        if entry is None:
+            return None
+        want = cls._adapter_key(entry.name)
+        if want:
+            named = [
+                r
+                for r in readable
+                if (key := cls._adapter_key(r[0])) and (want == key or want in key or key in want)
+            ]
+            if len(named) == 1:
+                return named[0]
+        vendor = entry.vendor
+        if vendor:
+            pool = [r for r in readable if r[3] == vendor]
+            same = [d for d in listing if d.vendor == vendor]
+            if len(pool) == 1 and len(same) == 1:
+                return pool[0]
+            if pool and len(pool) == len(same) and entry in same:
+                return pool[same.index(entry)]
+        return None
+
+    @classmethod
+    def _listing_for(cls, device: str | None, binary: str | None = None) -> list[Any] | None:
+        """
+        The binary's device list, but only when ``device`` is one the prefix cannot narrow.
+
+        Asking starts llama-server, so it is not done for CUDA0 or SYCL0, which resolve without
+        it. None when the list cannot be had: the caller then reports the device unresolved, as
+        it always did.
+        """
+        if not device:
+            return None
+        prefix = re.match(r"[A-Za-z_]+", device.strip())
+        if prefix is None or prefix.group(0).lower() in cls._DEVICE_VENDOR_PREFIXES:
+            return None
+        try:
+            from .llama_devices import list_llama_devices
+
+            listed = list_llama_devices(binary)
+        except Exception:  # noqa: BLE001 - a budget must not fail because a probe did
+            return None
+        return listed.devices if listed.available and listed.devices else None
+
+    @staticmethod
     def resolve_budgets(
         gpu_budget_mib: float | None,
         host_budget_mib: float | None,
         n_gpu: int | None = None,
         device: str | None = None,
         shared_memory_pool: bool = False,
+        llama_binary: str | None = None,
     ) -> dict[str, Any]:
         """
         Fill in missing budgets from live hardware, via the shared system monitor.
@@ -1264,7 +1358,11 @@ class GgufMemoryEstimator:
                     # being guessed at, because guessing sizes the load against the
                     # wrong card.
                     pinned = (
-                        GgufMemoryEstimator._pick_pinned_device(device, readable)
+                        GgufMemoryEstimator._pick_pinned_device(
+                            device,
+                            readable,
+                            GgufMemoryEstimator._listing_for(device, llama_binary),
+                        )
                         if device
                         else None
                     )
@@ -1622,6 +1720,14 @@ class GgufMemoryEstimator:
                 "out, because the kernel can reclaim those. Offloading fewer layers frees "
                 "nothing here -- shorten the context or quantize the KV cache instead."
             )
+            if best["n_cpu_moe"]:
+                result["notes"].append(
+                    "On an Intel iGPU under Vulkan, experts kept on the CPU (-ncmoe) are mapped "
+                    "into GPU-visible memory unless llama-server runs with --no-host (and "
+                    "--no-repack to avoid a second copy), so they count against this budget. "
+                    "A managed load adds both flags itself; when starting llama-server by hand, "
+                    "add them."
+                )
         if utilization < target_utilization:
             result["notes"].append(
                 f"Allocates {allocated:.0f} of {usable:.0f} MiB usable VRAM "

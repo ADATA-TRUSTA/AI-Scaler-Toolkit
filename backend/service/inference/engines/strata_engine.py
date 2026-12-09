@@ -44,11 +44,13 @@ from ...settings import (
     STRATA_PORT,
     STRATA_PYTHON,
     STRATA_RUNTIME_DIR,
+    STRATA_SYCL_CONVERSATION_CACHE_MIB,
     STRATA_VISION_BINARY,
+    TRUSTA_ACCEL,
     configure_logging,
 )
 from ...utils.process_identity import process_identity
-from ..strata_models import STRATA_GGUF_MODELS, strata_model_choice
+from ..strata_models import STRATA_GGUF_MODELS, strata_custom_choice, strata_model_choice
 from .base_engine import BaseEngine
 
 logger = configure_logging(__name__)
@@ -170,11 +172,18 @@ def gpu_backend() -> str | None:
     for neither.
 
     NVIDIA first: on a laptop with both, the discrete card is the one Strata is wanted for.
+    Unless TRUSTA_ACCEL says otherwise: the person who installed this chose a build, and
+    "cuda" or "xpu" there is a decision, where the probe below is only a default. It is
+    taken at its word even when no such card is found, as setup_env does.
     Intel is read from the DRM devices (vendor 0x8086) rather than a tool, because nothing
     like nvidia-smi is installed with the driver; on Windows, which has no DRM devices, from
     the display class registry. Upstream has no Intel build for Windows, but strata-sleep
     makes one (its patches 0007, 0009 and 0010), so both platforms can be Intel.
     """
+    if TRUSTA_ACCEL == "cuda":
+        return "cuda"
+    if TRUSTA_ACCEL == "xpu":
+        return "sycl"
     if shutil.which("nvidia-smi") is not None:
         return "cuda"
     if os.name == "nt":
@@ -305,9 +314,10 @@ def strata_update_needed() -> str | None:
     return f"the installed Strata {installed} is older than the {shipped} this build ships"
 
 
-def engine_build_info() -> dict[str, Any]:
+def engine_build_info(binary: Path | None = None) -> dict[str, Any]:
     """
-    BUILD.json beside STRATA_ENGINE_BINARY: what the engine was built with, or {}.
+    BUILD.json beside ``binary`` (default STRATA_ENGINE_BINARY): what the engine was built
+    with, or {}.
 
     scripts/build-*.sh in strata-sleep write it, and strata_sleep.py copies it into the
     package. A hand-made install may have none, so every reader of it has a fallback.
@@ -318,11 +328,13 @@ def engine_build_info() -> dict[str, Any]:
     the service was restarted (F-0096). So an empty value is looked up in .env first, which is
     where install_strata records it.
     """
-    if not STRATA_ENGINE_BINARY.strip():
-        _adopt_recorded_install()
-    if not STRATA_ENGINE_BINARY.strip():
-        return {}
-    path = Path(STRATA_ENGINE_BINARY).expanduser().parent / "BUILD.json"
+    if binary is None:
+        if not STRATA_ENGINE_BINARY.strip():
+            _adopt_recorded_install()
+        if not STRATA_ENGINE_BINARY.strip():
+            return {}
+        binary = Path(STRATA_ENGINE_BINARY).expanduser()
+    path = binary.parent / "BUILD.json"
     try:
         info = json.loads(path.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
@@ -336,7 +348,7 @@ def engine_backend() -> str:
     return backend if isinstance(backend, str) and backend else "cuda"
 
 
-def engine_sleeps() -> bool:
+def engine_sleeps(binary: Path | None = None) -> bool:
     """
     Whether this engine has deep sleep (--sleep-mode).
 
@@ -346,13 +358,36 @@ def engine_sleeps() -> bool:
     memory, and Level Zero has no equivalent, so it is started without the flag and never
     asked to sleep.
     """
-    sleeps = engine_build_info().get("sleep_mode")
+    sleeps = engine_build_info(binary).get("sleep_mode")
     if isinstance(sleeps, bool):
         return sleeps
     try:
-        return b"--sleep-mode" in Path(STRATA_ENGINE_BINARY).expanduser().read_bytes()
+        return b"--sleep-mode" in (binary or Path(STRATA_ENGINE_BINARY).expanduser()).read_bytes()
     except OSError:
         return False
+
+
+def shape_engine_binary(source: dict[str, Any]) -> Path | None:
+    """
+    The engine of a model shape that a run config names, or None.
+
+    An engine is compiled for one model geometry. A model of another shape (Qwen4-35B-A3B:
+    q4_lite) runs on the engine the strata-sleep package carries for it in
+    shapes/<shape>/engine/, and Strata's setup writes that program as the config's exe. Every
+    other model runs on STRATA_ENGINE_BINARY, whatever its config says.
+    """
+    exe = source.get("exe")
+    if (
+        not isinstance(exe, str)
+        or not exe
+        or exe.startswith("component:")
+        or not STRATA_HOME.strip()
+    ):
+        return None
+    if not _is_inside(exe, Path(STRATA_HOME).expanduser() / "shapes"):
+        return None
+    path = Path(exe).expanduser()
+    return path if path.is_file() else None
 
 
 def strata_python() -> str:
@@ -559,6 +594,22 @@ def prepare_model(gguf_path: str) -> Path:
         )
     family, model = choice
     gguf_dir = str(Path(gguf_path).expanduser().parent)
+    # The person's own Qwen4-35B-A3B files (a fine-tune): a custom build of their own, named
+    # after the files, so an official install of the same size is left alone. --gguf-dir names
+    # the file itself and --gguf-file each role, since setup knows them by the published names.
+    custom = strata_custom_choice(gguf_path)
+    custom_files = [f"shard1={custom.shard1}", f"shard2={custom.shard2}"] if custom else []
+    custom_args = ["--custom-label", custom.label] if custom else []
+    for item in custom_files:
+        custom_args += ["--gguf-file", item]
+    if custom:
+        gguf_dir = custom.shard1
+        logger.info(
+            "[Strata] %s: the person's own %s files, set up as a custom build run as %s",
+            Path(gguf_path).name,
+            family,
+            model,
+        )
     env = _with_strata_settings(os.environ.copy())
     env["PYTHONIOENCODING"] = "utf-8"
     # --set-default-data-dir records the folder without moving anything into it: the
@@ -588,6 +639,7 @@ def prepare_model(gguf_path: str) -> Path:
                 model,
                 "--gguf-dir",
                 gguf_dir,
+                *custom_args,
                 *data_dir_args,
             ],
             Path(STRATA_HOME).expanduser(),
@@ -600,6 +652,9 @@ def prepare_model(gguf_path: str) -> Path:
         # records STRATA_HOME / STRATA_PYTHON / STRATA_ENGINE_BINARY in .env.
         env["TRUSTA_STRATA_SETUP_ARGS"] = f"--family {family} --model {model}"
         env["TRUSTA_STRATA_GGUF_DIR"] = gguf_dir  # its own variable: a path may hold spaces
+        if custom:  # likewise, a label and each --gguf-file are one argument
+            env["TRUSTA_STRATA_CUSTOM_LABEL"] = custom.label
+            env["TRUSTA_STRATA_GGUF_FILES"] = "\n".join(custom_files)
         if STRATA_DATA_DIR.strip():
             env["TRUSTA_STRATA_DATA_DIR"] = str(Path(STRATA_DATA_DIR).expanduser())  # likewise
         if STRATA_INSTALL_DIR.strip():
@@ -637,11 +692,34 @@ def find_run_config(gguf_path: str) -> Path | None:
     way the model registry lists it, without knowing the run config exists.
     """
     home = Path(STRATA_HOME).expanduser()
+    choice = strata_model_choice(gguf_path)
+    custom = strata_custom_choice(gguf_path)
     for candidate in sorted(home.glob("strata-*.json")):
         try:
             run = json.loads(candidate.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             continue
+        # A custom build (the person's own files) is the config setup marked custom for them,
+        # never an official one that happens to share the folder or the size.
+        if custom is not None:
+            source = run.get("custom_source") if isinstance(run, dict) else None
+            if (
+                run.get("custom") is True
+                and isinstance(source, str)
+                and _same_file(source, custom.shard1)
+            ):
+                return candidate
+            continue
+        # A model setup prepares into a view of its own (Qwen4-35B-A3B's GGUF builds: --native
+        # is the trunk view setup wrote) names the folder it was given and its build instead.
+        own = run.get("own_gguf_dir") if isinstance(run, dict) else None
+        if (
+            choice is not None
+            and isinstance(own, str)
+            and run.get("model_name") == f"{choice[0]}-{choice[1]}".lower()
+            and _same_file(own, str(Path(gguf_path).expanduser().parent))
+        ):
+            return candidate
         args = run.get("args") if isinstance(run, dict) else None
         if not isinstance(args, list) or "--native" not in args[:-1]:
             continue
@@ -702,6 +780,23 @@ def vram_reserve_for_limit(limit_gb: float, free_mib: int) -> int:
     return max(reserve, 0)
 
 
+def _has_flag(args: list[str], flag: str) -> bool:
+    """Whether ``args`` already gives ``flag`` (as ``flag value`` or ``flag=value``)."""
+    return any(a == flag or a.startswith(flag + "=") for a in args)
+
+
+def _apply_sycl_conversation_cache(args: list[str]) -> list[str]:
+    """
+    ``args`` with a conversation cache for an Intel (SYCL) engine, unless one was chosen.
+
+    The CUDA engine sizes this cache itself; the SYCL one defaults to none. A value in the
+    run config or strata_extra_args (0 included) always wins.
+    """
+    if STRATA_SYCL_CONVERSATION_CACHE_MIB > 0 and not _has_flag(args, "--conversation-cache-mib"):
+        args = [*args, "--conversation-cache-mib", str(STRATA_SYCL_CONVERSATION_CACHE_MIB)]
+    return args
+
+
 def build_run_config(
     config: InferenceConfig,
     source: dict[str, Any],
@@ -725,15 +820,40 @@ def build_run_config(
     if vram_reserve_mib is not None:
         args = _set_flag(args, "--vram-reserve-mib", str(vram_reserve_mib))
     args = [a for a in args if a != "--sleep-mode"]  # the run config's sleep_mode key decides
+    if engine_backend() == "sycl":
+        args = _apply_sycl_conversation_cache(args)
     run["args"] = args
     _apply_vision(run, config, args)
     # On where the engine has it: it costs nothing until the first sleep, and freeing the GPU
     # for another program is what this engine is chosen for. The Intel engine has no deep
     # sleep (engine_sleeps), and asking an engine that cannot sleep to sleep stops its start.
-    run["sleep_mode"] = engine_sleeps()
-    run["exe"] = str(Path(STRATA_ENGINE_BINARY).expanduser())
+    shape_exe = shape_engine_binary(source)
+    run["sleep_mode"] = engine_sleeps(shape_exe) if shape_exe else engine_sleeps()
+    run["exe"] = str(shape_exe or Path(STRATA_ENGINE_BINARY).expanduser())
     run["log"] = log_path
     run.pop("port", None)  # the server is told its port on the command line
+    return run
+
+
+def apply_gpu_selection(source: dict[str, Any], selection: dict[str, Any] | None) -> dict[str, Any]:
+    """
+    The run config with the card a load's gpu_indexes chose, in place of the one setup wrote.
+
+    CUDA: the run config's "gpu", in nvidia-smi numbering, from which Strata's server sets
+    CUDA_VISIBLE_DEVICES itself (so a variable in this process would be overwritten). SYCL:
+    ONEAPI_DEVICE_SELECTOR in the run config's "env", which the server applies after the
+    inherited environment and which setup itself writes for a PC with two Intel cards. The
+    file on disk is not changed; only this load's copy.
+    """
+    if not selection:
+        return source
+    run = dict(source)
+    gpu = selection.get("strata_gpu")
+    if gpu is not None:
+        run["gpu"] = int(gpu)
+    extra_env = selection.get("strata_env") or {}
+    if extra_env:
+        run["env"] = {**(run.get("env") or {}), **{str(k): str(v) for k, v in extra_env.items()}}
     return run
 
 
@@ -749,6 +869,14 @@ def _load_env_defaults(windows: bool, backend: str) -> dict[str, str]:
         if backend == "sycl":
             defaults.update(_WINDOWS_INTEL_LOAD_ENV_DEFAULTS)
     return defaults
+
+
+def strata_error_message(body: object) -> str:
+    """The message in a Strata error body (``{"error": {"message": ...}}`` or a string)."""
+    error = body.get("error", body) if isinstance(body, dict) else body
+    if isinstance(error, dict) and error.get("message"):
+        return str(error["message"])
+    return str(error)
 
 
 class StrataEngine(BaseEngine):
@@ -929,23 +1057,33 @@ class StrataEngine(BaseEngine):
         logger.info("[Strata] restored the saved conversation: %s", body)
         return {"restored": True, "tokens": body.get("n_restored")}
 
-    def _save_slot(self) -> None:
+    def _save_slot(self) -> dict[str, Any]:
+        """
+        Save the conversation for the next load, and say how that went.
+
+        A refused save does not stop the unload: Strata refuses it when RAM is short (503
+        "not enough RAM to save the session"), and the unload is what gives that RAM back.
+        The summary goes out with the "unloaded" report so the caller learns it was lost.
+        """
         try:
             status, state = self._request("GET", "/is_sleeping", timeout=5)
             if status == 200 and state.get("is_sleeping"):
-                # A save would have to wake it, taking back VRAM another program holds
-                logger.warning("[Strata] asleep at unload: the conversation is not saved")
-                return
+                # A save would have to wake it, taking back VRAM another program holds. The
+                # API process saved it just before the sleep, and nothing changes while
+                # asleep (a request wakes it first), so that file is current.
+                logger.info("[Strata] asleep at unload: keeping the save made before the sleep")
+                return {"saved": False, "asleep": True, "reason": "asleep: a save would wake it"}
             status, body = self._request(
                 "POST", "/slots/0?action=save", {"filename": self._slot_file()}, timeout=600
             )
         except (urllib_error.URLError, OSError) as e:
             logger.warning("[Strata] the conversation was not saved: %s", e)
-            return
+            return {"saved": False, "reason": str(e)}
         if status == 200:
             logger.info("[Strata] saved the conversation: %s", body)
-        else:
-            logger.warning("[Strata] the conversation was not saved: %s", body)
+            return {"saved": True, "tokens": body.get("n_saved")}
+        logger.warning("[Strata] the conversation was not saved: %s", body)
+        return {"saved": False, "reason": strata_error_message(body), "http_status": status}
 
     # ---------------------- lifecycle ----------------------
     def load_model(self, config: InferenceConfig) -> None:
@@ -985,6 +1123,7 @@ class StrataEngine(BaseEngine):
         self.slot_dir.mkdir(parents=True, exist_ok=True)
         self._model_key = _safe_name(source_path.stem)
         self._stop_server()  # before the VRAM is measured: a stale server would hold it
+        source = apply_gpu_selection(source, self.gpu_selection)
         reserve = None
         if config.strata_vram_limit_gb is not None:
             gpu_key = source.get("gpu")
@@ -1017,6 +1156,8 @@ class StrataEngine(BaseEngine):
                 "llama_capabilities": capabilities,
                 "served_context_length": health.get("max_context"),
                 "slot_restore_summary": slot,
+                # the API process saves the conversation to it before a sleep (F-0066)
+                "strata_slot_file": self._slot_file(),
             }
         )
         logger.info(
@@ -1028,9 +1169,16 @@ class StrataEngine(BaseEngine):
 
     def unload(self) -> None:
         """Save the conversation, stop the server, and reset state."""
+        saved = None
         if self.config is not None and self.server_process:
-            self._save_slot()
+            saved = self._save_slot()
         self._stop_server()
         self.config = None
         self.stop_generation_flag.clear()
-        self.status_queue.put({"status": "unloaded", "message": "Strata engine unloaded"})
+        self.status_queue.put(
+            {
+                "status": "unloaded",
+                "message": "Strata engine unloaded",
+                "slot_save_summary": saved,
+            }
+        )

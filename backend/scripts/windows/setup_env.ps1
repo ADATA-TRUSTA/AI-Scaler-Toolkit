@@ -5,10 +5,11 @@
 # Usage:
 #   .\setup_env.ps1                # auto-detect the accelerator; install llama only if missing
 #                                  # (llama-server, llama-quantize and llama-fit-params)
-#   .\setup_env.ps1 -Accel xpu     # force cuda | xpu
+#   .\setup_env.ps1 -Accel xpu     # force cuda | xpu (env TRUSTA_ACCEL=xpu does the same,
+#                                  # matching setup_env.sh; the parameter wins)
 #   .\setup_env.ps1 -Llama skip    # skip llama entirely
 #   .\setup_env.ps1 -Llama force   # reinstall even if already present
-#   .\setup_env.ps1 -LlamaBackend vulkan  # force the generic Vulkan build (sees every Intel/AMD/NVIDIA card)
+#   .\setup_env.ps1 -LlamaBackend vulkan  # force the generic Vulkan build (auto picks it for -Accel xpu)
 #   .\setup_env.ps1 -LlamaBackend cpu     # CPU-only build (no GPU, or the GPU build will not install)
 #   .\setup_env.ps1 -AllowLlamaFallback   # unattended: accept a degraded llama instead of stopping
 #   .\setup_env.ps1 -SkipXpuCheck  # skip the post-sync XPU smoke check
@@ -24,8 +25,8 @@ param(
     [string]$Llama = "auto",
     [switch]$InstallLlama,             # Deprecated alias for -Llama force; kept so existing invocations keep working
     [string]$LlamaVersion = "",        # Pinned llama version; defaults to $LlamaVersionDefault below, or env TRUSTA_LLAMA_VERSION
-    # llama inference backend, decoupled from the torch accel: auto = cuda when NVIDIA is present,
-    # else vulkan (env TRUSTA_LLAMA_BACKEND also overrides it)
+    # llama inference backend: auto follows the torch accel, cuda for cuda and vulkan for xpu
+    # (env TRUSTA_LLAMA_BACKEND also overrides it)
     [ValidateSet("auto", "cuda", "vulkan", "cpu")]
     [string]$LlamaBackend = "auto",
     # Unattended installs cannot stop to ask, so let them accept a llama whose CPU backend
@@ -33,9 +34,12 @@ param(
     # check. Env TRUSTA_LLAMA_ALLOW_FALLBACK=1 does the same.
     [switch]$AllowLlamaFallback,
     [switch]$SkipXpuCheck,             # Skip the post-sync XPU smoke check (env TRUSTA_SKIP_XPU_CHECK=1 also skips it)
-    # The check is killed after this long: an old driver can hang, not raise. Env
-    # TRUSTA_XPU_CHECK_TIMEOUT sets the same thing (matching setup_env.sh); this parameter wins.
-    [int]$XpuCheckTimeoutSec = 300
+    # The check is killed after this long: an old driver can hang, not raise. 900, not the 300
+    # it was: the first run on an Intel GPU compiles its kernels, measured at 282 s on an Intel
+    # iGPU with a cold cache and longer when the machine is busy, so 300 failed a working
+    # driver by 18 s and blamed it. Env TRUSTA_XPU_CHECK_TIMEOUT sets the same thing
+    # (matching setup_env.sh); this parameter wins.
+    [int]$XpuCheckTimeoutSec = 900
 )
 
 $ErrorActionPreference = "Stop"
@@ -213,11 +217,11 @@ $LlamaTools = [ordered]@{
 $LlamaToolsDir   = Join-Path $ServiceDir "utils\llama-tools"
 $LlamaCppUrl     = "https://github.com/ggml-org/llama.cpp"
 # The one place the pinned build is named. -LlamaVersion / TRUSTA_LLAMA_VERSION override it.
-# b11960 is release v0.8.0; setup_env.sh records how a release names its build. Keep the
+# b12977 is release v1.1.1; setup_env.sh records how a release names its build. Keep the
 # tag at the end of this line: tests/unit/test_llama_paths_agree.py finds the Windows pin
 # by matching a b-tag there, and a trailing comment would hide it from the one test that
 # keeps both platforms on the same build.
-$LlamaVersionDefault = "b11960"
+$LlamaVersionDefault = "b12977"
 # The convert scripts come from an archive of the tag, not a checkout.
 #
 # git used to be a hard prerequisite of this script and of the desktop launcher's preflight
@@ -626,6 +630,21 @@ function Resolve-LlamaCrt {
     return $false
 }
 
+# The compute backend a llama binary reports ("cuda", "vulkan", "cpu", ...), from the same probe
+# Test-LlamaBinary runs; empty when it cannot run yet.
+function Get-LlamaComputeBackend {
+    param([string]$Binary)
+    $probe = Join-Path $ProjectRoot "scripts\llama_backend.py"
+    $python = Get-VenvPython
+    if (-not (Test-Path $probe) -or -not (Test-Path $python)) { return "" }
+    try {
+        $json = (& $python -u $probe $Binary --json 2>$null | Out-String)
+        $compute = ($json | ConvertFrom-Json).compute
+        if ($compute) { return [string]$compute }
+    } catch { }
+    return ""
+}
+
 # Verify what was installed instead of trusting it: scripts/llama_backend.py explains why
 # "is it CUDA?" is not a sufficient question on its own.
 function Test-LlamaBinary {
@@ -852,7 +871,13 @@ function Test-XpuUsable {
     if (-not $proc.WaitForExit($XpuCheckTimeoutSec * 1000)) {
         $proc.Kill()
         $proc.WaitForExit()
-        Die "the XPU check did not finish within ${XpuCheckTimeoutSec}s: kernel compilation is hanging, which an outdated Intel GPU driver causes. Update the driver, then re-run (or pass -SkipXpuCheck to bypass)."
+        Die ("the XPU check did not finish within ${XpuCheckTimeoutSec}s. The first run on an Intel GPU " +
+            "compiles its kernels, which takes several minutes on a cold cache (about 5 on an Intel iGPU, " +
+            "longer while the machine is busy), so a slow or busy machine can run out of time with nothing " +
+            "wrong. Run setup again with a longer limit (-XpuCheckTimeoutSec 1800, or " +
+            "TRUSTA_XPU_CHECK_TIMEOUT=1800); the cache it builds makes later runs quick. If it stops here " +
+            "again, the driver and this torch build do not match: the driver and runtime versions printed " +
+            "above say whether yours is older than 32.0.101.8801. Update it, or pass -SkipXpuCheck to bypass.")
     }
     if ($proc.ExitCode -ne 0) {
         Die "the XPU check failed (exit $($proc.ExitCode)); see the message above. Pass -SkipXpuCheck to bypass."
@@ -949,6 +974,17 @@ function Get-LlamaConvertTooling {
 # to be Intel. Most Windows desktops do have an Intel iGPU, so it was usually right; on
 # the ones that do not, it downloaded 2.7 GB of XPU torch that could never be used. A
 # virtual machine is the clearest case: its only display adapter is the hypervisor's.
+# TRUSTA_ACCEL is what setup_env.sh reads, and what a caller that cannot easily add a
+# parameter sets. Windows had only -Accel, so the variable was honoured on Linux and
+# silently ignored here: on a machine with both an NVIDIA and an Intel card this script
+# then picked CUDA whatever the caller asked for. Checked like the parameter is.
+if (-not $Accel -and $env:TRUSTA_ACCEL) {
+    $fromEnv = $env:TRUSTA_ACCEL.Trim().ToLowerInvariant()
+    if ($fromEnv -notin @("cuda", "xpu")) {
+        Die "unsupported accelerator: $($env:TRUSTA_ACCEL) (use cuda or xpu)"
+    }
+    $Accel = $fromEnv
+}
 if (-not $Accel) {
     if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
         $Accel = "cuda"
@@ -1032,11 +1068,14 @@ if ($backend -notin @("auto", "cuda", "vulkan", "cpu")) {
 }
 $script:LlamaBackendResolved = $backend
 if ($LlamaBackendResolved -eq "auto") {
-    # auto: native CUDA build when an NVIDIA card is present (fastest), otherwise the generic Vulkan build
-    if (Get-Command nvidia-smi -ErrorAction SilentlyContinue) {
-        $script:LlamaBackendResolved = "cuda"
-    } else {
+    # auto follows the torch accel: the CUDA build for cuda, the Vulkan build for xpu. It used to
+    # follow nvidia-smi alone, so an XPU install on a machine that also has an RTX got a CUDA
+    # llama-server that lists no Intel card, while every engine takes only the cards of the
+    # environment the backend is deployed with (gpu_selection.py). Same rule as setup_env.sh.
+    if ($Accel -eq "xpu") {
         $script:LlamaBackendResolved = "vulkan"
+    } else {
+        $script:LlamaBackendResolved = "cuda"
     }
 }
 
@@ -1140,6 +1179,21 @@ if ($LlamaMode -eq "skip") {
             } else {
                 Write-Warning "[setup_env] could not install $LlamaVersion; keeping $was at $existingLlama"
                 $binStatus = "already present ($was; could not install $LlamaVersion)"
+            }
+        } elseif ((Test-InLlamaBinDir -Binary $existingLlama) -and
+                  ($LlamaBackendResolved -in @("cuda", "vulkan")) -and
+                  (($existingBackend = Get-LlamaComputeBackend -Binary $existingLlama) -in @("cuda", "vulkan")) -and
+                  ($existingBackend -ne $LlamaBackendResolved)) {
+            # Our own install of the other backend: this machine was set up for the other
+            # accelerator before. Left alone, verification below would refuse it and stop the run.
+            # Only a GPU build that answered is judged; one that found no device reports "cpu".
+            Write-Host "[setup_env] llama in $LlamaBinDir is the $existingBackend build; -Accel $Accel wants $LlamaBackendResolved, installing it"
+            Install-LlamaRelease
+            if ($LlamaInstalled) {
+                $binStatus = "release $LlamaVersion ($LlamaBackendResolved), replacing the $existingBackend build"
+            } else {
+                Write-Warning "[setup_env] could not install the $LlamaBackendResolved llama; keeping the $existingBackend build"
+                $binStatus = "already present ($existingBackend; could not install $LlamaBackendResolved)"
             }
         } elseif ($missingTools.Count -eq 0) {
             Write-Host "[setup_env] llama binary already present at $existingLlama — leaving it alone (-Llama force to reinstall)"

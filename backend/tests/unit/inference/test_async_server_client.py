@@ -1172,25 +1172,6 @@ def test_build_chat_payload_vllm_uses_repetition_penalty():
     assert "repeat_penalty" not in p["extra_body"]
 
 
-def test_apply_thinking_tag_qwen():
-    p = build_chat_payload(
-        "Qwen/Qwen2.5-0.5B-Instruct",
-        [{"role": "user", "content": "hi"}],
-        {"enable_thinking": False},
-        stream=False,
-        engine=InferenceEngine.VLLM,
-    )
-    assert p["messages"][-1]["content"].endswith("/no_think")
-    p2 = build_chat_payload(
-        "Qwen/Qwen2.5-0.5B-Instruct",
-        [{"role": "user", "content": "hi"}],
-        {"enable_thinking": True},
-        stream=False,
-        engine=InferenceEngine.VLLM,
-    )
-    assert p2["messages"][-1]["content"].endswith("/think")
-
-
 def test_reasoning_effort_reaches_vllm_as_a_request_field():
     # vLLM hands the request field to the template and to Harmony (gpt-oss).
     p = build_chat_payload(
@@ -1230,41 +1211,51 @@ def test_no_reasoning_effort_sends_no_level(engine):
     assert "reasoning_effort" not in p["extra_body"]["chat_template_kwargs"]
 
 
-def test_apply_thinking_tag_skipped_for_qwen35():
-    # Qwen3.5 has no /think soft switch; only chat_template_kwargs toggles
-    # thinking. The literal tag would leak into the prompt and confuse the
-    # model (verified against Qwen3.5-35B-A3B on llama-server).
+@pytest.mark.parametrize(
+    "model",
+    [
+        "Qwen/Qwen3-4B",
+        "unsloth/Qwen3.5-35B-GGUF",
+        # What Strata reports: the HF repo id, no config.json to read an arch from.
+        "orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF",
+        "llama-x",
+    ],
+)
+@pytest.mark.parametrize(
+    "engine", [InferenceEngine.LLAMA_SERVER, InferenceEngine.VLLM, InferenceEngine.STRATA]
+)
+def test_thinking_toggle_never_edits_message_text(model, engine):
+    # A /think or /no_think suffix on the newest user turn made the next turn's
+    # history differ from the cached prompt (Strata reused 0 tokens on turn 2), and
+    # Qwen3.5+ templates have no soft switch to consume it. Every server engine
+    # reads chat_template_kwargs instead.
     for flag in (True, False):
         p = build_chat_payload(
-            "unsloth/Qwen3.5-35B-GGUF",
-            [{"role": "user", "content": "hi"}],
+            model,
+            [
+                {"role": "user", "content": "hi"},
+                {"role": "assistant", "content": "a"},
+                {"role": "user", "content": [{"type": "text", "text": "again"}]},
+            ],
             {"enable_thinking": flag},
             stream=False,
-            engine=InferenceEngine.LLAMA_SERVER,
+            engine=engine,
         )
-        assert p["messages"][-1]["content"] == "hi"
+        assert p["messages"][0]["content"] == "hi"
+        assert p["messages"][-1]["content"] == [{"type": "text", "text": "again"}]
         assert p["extra_body"]["chat_template_kwargs"]["enable_thinking"] is flag
 
 
-def test_apply_thinking_tag_noop_non_qwen_or_unset():
-    # non-Qwen model: untouched
+def test_thinking_unset_sends_no_template_kwarg():
     p = build_chat_payload(
-        "llama-x",
-        [{"role": "user", "content": "hi"}],
-        {"enable_thinking": False},
-        stream=False,
-        engine=InferenceEngine.LLAMA_SERVER,
-    )
-    assert p["messages"][-1]["content"] == "hi"
-    # Qwen but enable_thinking unset: untouched
-    p2 = build_chat_payload(
         "Qwen/Qwen2.5",
         [{"role": "user", "content": "hi"}],
         {},
         stream=False,
         engine=InferenceEngine.VLLM,
     )
-    assert p2["messages"][-1]["content"] == "hi"
+    assert p["messages"][-1]["content"] == "hi"
+    assert "enable_thinking" not in (p.get("extra_body") or {}).get("chat_template_kwargs", {})
 
 
 def test_generate_stream_reasoning_on_its_own_key():
@@ -1751,3 +1742,129 @@ def test_llama_server_is_not_asked(monkeypatch):
     asyncio.run(c.generate([{"role": "user", "content": "hi"}], {"total_timeout": 5}))
     assert seen == []
     assert len(calls) == 1
+
+
+# ------------------------------ Strata cache hints ------------------------------
+_HINTS = {"strata_checkpoint": False, "strata_prefix": {"messages": 2}}
+
+
+# llama-server too: it can front an external Strata (llama_server_url), as for strata_tune.
+@pytest.mark.parametrize("engine", [InferenceEngine.STRATA, InferenceEngine.LLAMA_SERVER])
+def test_build_chat_payload_sends_strata_hints_where_strata_may_listen(engine):
+    p = build_chat_payload(
+        "qwen",
+        [{"role": "user", "content": "hi"}],
+        {"strata_hints": _HINTS},
+        stream=True,
+        engine=engine,
+    )
+    assert p["extra_body"]["strata_checkpoint"] is False
+    assert p["extra_body"]["strata_prefix"] == {"messages": 2}
+
+
+def test_build_chat_payload_keeps_strata_hints_from_vllm():
+    p = build_chat_payload(
+        "qwen",
+        [{"role": "user", "content": "hi"}],
+        {"strata_hints": _HINTS},
+        stream=True,
+        engine=InferenceEngine.VLLM,
+    )
+    extra = p.get("extra_body", {})
+    assert "strata_checkpoint" not in extra and "strata_prefix" not in extra
+
+
+# --- reasoning_effort against a chat template's allow-list (Qwen4) ---------------------
+
+# The check in Qwen4-35B-A3B's GGUF chat template, verbatim.
+_QWEN4_EFFORT_CHECK = (
+    "{%- if reasoning_effort is not none and reasoning_effort not in "
+    "('xhigh', 'high', 'low', 'off') -%}"
+)
+
+
+def test_template_reasoning_efforts_reads_the_allow_list():
+    from service.inference.async_server_client import template_reasoning_efforts
+
+    assert template_reasoning_efforts(_QWEN4_EFFORT_CHECK) == {"xhigh", "high", "low", "off"}
+    assert template_reasoning_efforts('{% if reasoning_effort in ["low", "high"] %}') == {
+        "low",
+        "high",
+    }
+    # gpt-oss interpolates the level without checking it: nothing to fit against.
+    assert template_reasoning_efforts("Reasoning: {{ reasoning_effort }}") is None
+    assert template_reasoning_efforts(None) is None
+
+
+@pytest.mark.parametrize(
+    ("level", "accepted", "sent"),
+    [
+        ("medium", {"xhigh", "high", "low", "off"}, "high"),  # tie between low and high
+        ("minimal", {"xhigh", "high", "low", "off"}, "low"),
+        ("max", {"xhigh", "high", "low", "off"}, "xhigh"),
+        ("high", {"xhigh", "high", "low", "off"}, "high"),
+        ("medium", None, "medium"),  # no allow-list: unchanged
+        ("ultra", {"low", "high"}, "ultra"),  # not a graded level we can place: unchanged
+    ],
+)
+def test_fit_reasoning_effort_picks_the_nearest_accepted_level(level, accepted, sent):
+    from service.inference.async_server_client import fit_reasoning_effort
+
+    assert fit_reasoning_effort(level, None if accepted is None else frozenset(accepted)) == sent
+
+
+def _llama_client_with(monkeypatch, props):
+    import httpx2
+
+    from service.inference import async_server_client as module
+
+    seen = []
+
+    def answer(request):
+        seen.append(str(request.url))
+        return props(request)
+
+    real = httpx2.AsyncClient
+    monkeypatch.setattr(
+        module.httpx2,
+        "AsyncClient",
+        lambda **kw: real(transport=httpx2.MockTransport(answer), **kw),
+    )
+    calls = []
+
+    def handler(kwargs):
+        calls.append(kwargs)
+        return _Completion(choices=[_Choice(message=_Msg(content="ok"))], usage=_Usage(1, 1, 2))
+
+    c = _client_with(handler)
+    c.engine = InferenceEngine.LLAMA_SERVER
+    c.base_url = "http://127.0.0.1:5001/v1"
+    return c, calls, seen
+
+
+def test_medium_is_sent_as_a_level_the_qwen4_template_accepts(monkeypatch):
+    """Qwen4's template raised on "medium", which llama-server returned as HTTP 500."""
+    import httpx2
+
+    c, calls, seen = _llama_client_with(
+        monkeypatch, lambda r: httpx2.Response(200, json={"chat_template": _QWEN4_EFFORT_CHECK})
+    )
+    params = {"total_timeout": 5, "reasoning_effort": "medium"}
+    asyncio.run(c.generate([{"role": "user", "content": "hi"}], params))
+    asyncio.run(c.generate([{"role": "user", "content": "hi"}], params))
+    kwargs = calls[-1]["extra_body"]["chat_template_kwargs"]
+    assert kwargs["reasoning_effort"] == "high"
+    # Read once per client (one loaded model), not per request.
+    assert seen == ["http://127.0.0.1:5001/props"]
+
+
+def test_unreadable_props_sends_the_level_unchanged(monkeypatch):
+    import httpx2
+
+    c, calls, _ = _llama_client_with(monkeypatch, lambda r: httpx2.Response(404))
+    asyncio.run(
+        c.generate(
+            [{"role": "user", "content": "hi"}], {"total_timeout": 5, "reasoning_effort": "medium"}
+        )
+    )
+    assert calls[0]["extra_body"]["chat_template_kwargs"]["reasoning_effort"] == "medium"

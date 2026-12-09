@@ -20,6 +20,7 @@ Run:
     pytest tests/smoke/test_transformers_worker_smoke.py -s
 Override the model with SMOKE_MODEL (small models only; it must fit the GPU).
 """
+import multiprocessing
 import threading
 import time
 
@@ -48,8 +49,14 @@ def loaded_manager():
     """Provision the model into the repo-local cache and load it once.
 
     The worker loads via the explicit local snapshot path (model_path), not
-    the hub cache: the worker is forked, so hub cache constants were already
-    fixed at import time and env vars set here would be ignored.
+    the hub cache, so it does not depend on env vars set after import.
+
+    The worker is started with "spawn", as service/app.py does for the real
+    service. Under pytest's default "fork" it inherits this process's CUDA
+    context, and once an earlier test in the session has trained in-process
+    (the offload matrix), CUDA is already initialised here and the forked
+    worker dies on its first kernel ("Cannot re-initialize CUDA in forked
+    subprocess"). Restored afterwards so other tests keep the default.
     """
     try:
         model_id, snapshot_path = ensure_hf_model()
@@ -59,6 +66,8 @@ def loaded_manager():
     from service.config_models import InferenceConfig, InferenceEngine
     from service.model_manager import ModelManager
 
+    previous_start_method = multiprocessing.get_start_method(allow_none=True)
+    multiprocessing.set_start_method("spawn", force=True)
     mm = ModelManager()
     cfg = InferenceConfig(
         model_name=model_id,
@@ -93,6 +102,7 @@ def loaded_manager():
             mm.inference_process.stop_process()
         except Exception:
             pass
+        multiprocessing.set_start_method(previous_start_method, force=True)
 
 
 def test_transformers_worker_generate_and_stream(loaded_manager):

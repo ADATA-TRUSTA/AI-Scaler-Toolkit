@@ -36,6 +36,8 @@ from service.inference.gguf_estimator import (
 from service.inference.gguf_inspect import (
     GgufModelInfo,
     GgufTensor,
+    _build_indexer_k_rows,
+    _build_recurrent_layers,
     _build_swa_layers,
     classify_tensor,
     register_extra_ggml_types,
@@ -145,6 +147,7 @@ def run(est, **kwargs):
     "name, expected",
     [
         ("token_embd.weight", (-1, "input")),
+        ("per_layer_token_embd.weight", (-1, "input_ple")),  # PLE table stays on the host
         ("output.weight", (4, "output")),
         ("output_norm.weight", (4, "output")),
         ("blk.0.attn_q.weight", (0, "attn")),
@@ -414,6 +417,47 @@ def test_linear_attention_layers_hold_fixed_state_instead_of_a_kv_cache(monkeypa
     assert gpu(short, "context") == pytest.approx(3 + 1)
     assert gpu(long, "context") == pytest.approx(3 + 8)
     assert any("Hybrid attention" in note for note in short["notes"])
+
+
+def test_explicit_recurrent_layer_list_wins_over_the_interval():
+    """qwen4exp writes attention.recurrent_layers; without it every layer read as recurrent."""
+    flags = [True, True, True, False, True, True, True, False]
+    values = {"attention.recurrent_layers": flags, "full_attention_interval": 2}
+    hp = lambda key, default=None: values.get(key, default)  # noqa: E731
+    assert _build_recurrent_layers("qwen4exp", hp, 8, True) == flags
+    # The Qwen 3.5 families without the list still use the interval.
+    assert _build_recurrent_layers("qwen35moe", lambda k, d=None: d, 4, True) == [
+        True,
+        True,
+        True,
+        False,
+    ]
+
+
+def test_qwen4exp_indexer_rows_follow_the_compress_ratios():
+    values = {"attention.indexer.key_length": 128, "attention.compress_ratios": [0, 0, 0, 4]}
+    hp = lambda key, default=None: values.get(key, default)  # noqa: E731
+    assert _build_indexer_k_rows("qwen4exp", hp, 4) == [0, 0, 0, 256]
+    assert _build_indexer_k_rows("glm5next", hp, 4) == [0, 0, 0, 0]
+
+
+def test_indexer_cache_adds_k_only_rows_on_its_layers(monkeypatch):
+    """Qwen4's QSA indexer cache: measured 160 MiB at -c 32768 next to 640 MiB of KV."""
+    est = GgufMemoryEstimator()
+
+    def info(path):
+        model = make_info(recurrent_layers=[True, True, True, False], n_embd_s=256 * 1024)
+        # 2048 f16 values per cell at CTX cells is 1 MiB, the same as one layer's KV.
+        model.indexer_k_rows = [0, 0, 0, 2048]
+        return model
+
+    monkeypatch.setattr(est, "load_info", info)
+    f16 = run(est, n_gpu_layers=-1)
+    q8 = run(est, n_gpu_layers=-1, cache_type_k="q8_0", cache_type_v="q8_0")
+    # 3 recurrent layers at 1 MiB, one attention layer's KV (1 MiB) and its indexer (1 MiB).
+    assert gpu(f16, "context") == pytest.approx(3 + 1 + 1)
+    # The indexer follows -ctk, so q8_0 shrinks it along with the KV cache.
+    assert gpu(q8, "context") == pytest.approx(3 + 2 * kv_bytes_per_element("q8_0") / 2, abs=0.01)
 
 
 def test_recurrent_state_scales_with_parallel_sequences(monkeypatch):
@@ -1682,3 +1726,144 @@ def test_sweep_leaves_a_discrete_row_charged_to_its_own_pools(estimator, monkeyp
     row = result["rows"][0]
     assert row["gpu_charge_mib"] == row["gpu_mib"]
     assert row["host_charge_mib"] == row["host_mib"]
+
+
+# --------------------------------------------------------------------------
+# A Vulkan id means nothing until the binary's own device list says what it is
+# --------------------------------------------------------------------------
+
+
+def _listing(*entries):
+    from service.inference.llama_devices import LlamaDevice
+
+    return [
+        LlamaDevice(id=i, backend=i.rstrip("0123456789"), name=n, vendor=v, total_mib=1)
+        for i, n, v in entries
+    ]
+
+
+# What a Vulkan build prints on a machine with an NVIDIA card and an Intel GPU: the loader's
+# order, NVIDIA first, which is not the order the system lists the adapters in.
+_VULKAN_BOTH = _listing(
+    ("Vulkan0", "NVIDIA GeForce RTX 5060 Ti", "nvidia"),
+    ("Vulkan1", "Intel(R) Graphics", "intel"),
+)
+
+
+@pytest.mark.parametrize(
+    "device, expected",
+    [
+        ("Vulkan0", ("NVIDIA GeForce RTX 5060 Ti", 14.6, False, "nvidia")),
+        ("Vulkan1", ("Intel(R) Graphics", 100.3, True, "intel")),
+        ("vulkan1", ("Intel(R) Graphics", 100.3, True, "intel")),  # llama.cpp is case-blind
+        ("Vulkan2", None),  # not in the list
+    ],
+)
+def test_a_vulkan_id_is_resolved_from_the_binarys_list(device, expected):
+    assert GgufMemoryEstimator._pick_pinned_device(device, _TWO_ADAPTERS, _VULKAN_BOTH) == expected
+
+
+def test_the_system_may_list_the_adapters_in_the_other_order():
+    reordered = list(reversed(_TWO_ADAPTERS))
+    picked = GgufMemoryEstimator._pick_pinned_device("Vulkan1", reordered, _VULKAN_BOTH)
+    assert picked == ("Intel(R) Graphics", 100.3, True, "intel")
+
+
+def test_trademark_marks_and_punctuation_do_not_stop_a_name_matching():
+    adapters = [("Intel Arc B580 Graphics", 11.0, False, "intel")]
+    listing = _listing(("Vulkan0", "Intel(R) Arc(TM) B580 Graphics", "intel"))
+    assert GgufMemoryEstimator._pick_pinned_device("Vulkan0", adapters, listing) == adapters[0]
+
+
+def test_two_cards_of_one_vendor_are_told_apart_by_position_when_the_counts_agree():
+    adapters = [("Card A", 10.0, False, "nvidia"), ("Card B", 20.0, False, "nvidia")]
+    listing = _listing(("Vulkan0", "Other name 1", "nvidia"), ("Vulkan1", "Other name 2", "nvidia"))
+    assert GgufMemoryEstimator._pick_pinned_device("Vulkan1", adapters, listing) == adapters[1]
+
+
+def test_nothing_is_claimed_when_the_system_and_the_binary_disagree_about_how_many():
+    adapters = [("Card A", 10.0, False, "nvidia"), ("Card B", 20.0, False, "nvidia")]
+    listing = _listing(("Vulkan0", "Unrelated 1", "nvidia"))
+    assert GgufMemoryEstimator._pick_pinned_device("Vulkan0", adapters, listing) is None
+
+
+def test_without_a_list_a_vulkan_id_is_still_unresolved_as_before():
+    assert GgufMemoryEstimator._pick_pinned_device("Vulkan1", _TWO_ADAPTERS) is None
+    assert GgufMemoryEstimator._pick_pinned_device("Vulkan1", _TWO_ADAPTERS, []) is None
+
+
+def test_the_list_is_only_asked_for_when_the_prefix_cannot_say(monkeypatch):
+    from service.inference import llama_devices
+
+    asked = []
+
+    def fake(binary=None):
+        asked.append(binary)
+        return llama_devices.LlamaDevicesResponse(
+            available=True, binary="llama-server", devices=list(_VULKAN_BOTH)
+        )
+
+    monkeypatch.setattr(llama_devices, "list_llama_devices", fake)
+    assert GgufMemoryEstimator._listing_for("CUDA0") is None
+    assert GgufMemoryEstimator._listing_for("SYCL1") is None
+    assert GgufMemoryEstimator._listing_for(None) is None
+    assert asked == []
+    assert GgufMemoryEstimator._listing_for("Vulkan1", "my-llama") == list(_VULKAN_BOTH)
+    assert asked == ["my-llama"]
+
+
+def test_a_failing_probe_does_not_fail_the_budget(monkeypatch):
+    from service.inference import llama_devices
+
+    def boom(binary=None):
+        raise RuntimeError("no binary")
+
+    monkeypatch.setattr(llama_devices, "list_llama_devices", boom)
+    assert GgufMemoryEstimator._listing_for("Vulkan1") is None
+
+
+def test_pinning_the_intel_card_on_vulkan_sizes_the_load_against_the_intel_card(monkeypatch):
+    """The reason for all of the above: Vulkan1 on this machine is the Intel GPU, so its memory is
+    the budget -- not the NVIDIA card's, which is where a device the prefix cannot read lands."""
+    _patch_system_monitor(
+        monkeypatch,
+        [
+            _FakeGpu(14.6, name="NVIDIA GeForce RTX 5060 Ti", vendor="nvidia"),
+            _FakeGpu(100.3, name="Intel(R) Graphics", is_integrated=True, vendor="intel"),
+        ],
+    )
+    monkeypatch.setattr(
+        GgufMemoryEstimator, "_listing_for", staticmethod(lambda d, b=None: _VULKAN_BOTH)
+    )
+
+    result = GgufMemoryEstimator.resolve_budgets(None, None, 1, "Vulkan1")
+
+    assert result["gpu_budget_mib"] == pytest.approx(100.3 * 1024)
+    assert result["gpu_devices"] == ["Intel(R) Graphics"]
+    assert result["gpu_budget_pinned_device"] == "Vulkan1"
+    assert result["gpu_budget_is_shared_memory"] is True  # an iGPU draws on system RAM
+
+
+def test_resolve_budgets_still_reports_an_unresolvable_vulkan_id(monkeypatch):
+    _patch_system_monitor(
+        monkeypatch,
+        [
+            _FakeGpu(14.6, name="NVIDIA GeForce RTX 5060 Ti", vendor="nvidia"),
+            _FakeGpu(100.3, name="Intel(R) Graphics", is_integrated=True, vendor="intel"),
+        ],
+    )
+    monkeypatch.setattr(GgufMemoryEstimator, "_listing_for", staticmethod(lambda d, b=None: None))
+    result = GgufMemoryEstimator.resolve_budgets(None, None, 1, "Vulkan1")
+    assert result["gpu_budget_device_unresolved"] == "Vulkan1"
+
+
+def test_parse_load_mode_notes_match_the_legacy_flags():
+    """llama.cpp v1.0's --load-mode carries the same host-memory notes as --mlock / --no-mmap."""
+    mlock = parse_llama_server_args("--mlock")["warnings"]
+    no_mmap = parse_llama_server_args("--no-mmap")["warnings"]
+    assert parse_llama_server_args("--load-mode mmap+mlock")["warnings"] == mlock
+    assert parse_llama_server_args("-lm none")["warnings"] == no_mmap
+    assert parse_llama_server_args("--load-mode=mlock")["warnings"] == mlock + no_mmap
+    result = parse_llama_server_args("--load-mode mmap -ngl 20")
+    assert result["warnings"] == []
+    assert result["settings"]["n_gpu_layers"] == 20

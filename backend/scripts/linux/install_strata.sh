@@ -26,6 +26,10 @@
 #                             which downloads about 76 GB unless --gguf-dir names the files)
 #   TRUSTA_STRATA_GGUF_DIR    the model's GGUF files already on disk: setup's --gguf-dir, as one
 #                             argument (a path may hold spaces, which _SETUP_ARGS splits on)
+#   TRUSTA_STRATA_CUSTOM_LABEL  setup's --custom-label, as one argument: the model files are the
+#                             person's own (a fine-tune), installed under this name
+#   TRUSTA_STRATA_GGUF_FILES  setup's --gguf-file ROLE=PATH, one per line (Qwen4-35B-A3B's own
+#                             files under names of their own: shard1=..., shard2=...)
 #   TRUSTA_STRATA_DATA_DIR    where Strata keeps what it derives from a model (the expert pack,
 #                             the draft layer): setup's --data-dir, also as one argument. Recorded
 #                             with --set-default-data-dir, which moves nothing that already exists
@@ -123,6 +127,12 @@ esac
 # vision on, setup would compile one of its own and could replace the engine.
 read -r -a setup_args <<< "$STRATA_SETUP_ARGS"
 [[ -z "${TRUSTA_STRATA_GGUF_DIR:-}" ]] || setup_args+=(--gguf-dir "$TRUSTA_STRATA_GGUF_DIR")
+[[ -z "${TRUSTA_STRATA_CUSTOM_LABEL:-}" ]] || setup_args+=(--custom-label "$TRUSTA_STRATA_CUSTOM_LABEL")
+if [[ -n "${TRUSTA_STRATA_GGUF_FILES:-}" ]]; then
+    while IFS= read -r gguf_file; do
+        [[ -z "$gguf_file" ]] || setup_args+=(--gguf-file "$gguf_file")
+    done <<< "$TRUSTA_STRATA_GGUF_FILES"
+fi
 [[ -z "${TRUSTA_STRATA_DATA_DIR:-}" ]] || setup_args+=(--data-dir "$TRUSTA_STRATA_DATA_DIR" --set-default-data-dir)
 echo "$LOG_TAG running Strata's setup: --yes --no-start --vision no ${backend_args[*]} ${setup_args[*]}"
 (cd "$STRATA_DIR" && "$python" setup.py --yes --no-start --vision no "${backend_args[@]}" "${setup_args[@]}") ||

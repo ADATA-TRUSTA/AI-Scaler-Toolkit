@@ -4,6 +4,7 @@ Supports streaming inference with Accelerate, quantization, and model offload.
 """
 
 import multiprocessing
+import os
 
 multiprocessing.set_start_method("spawn", force=True)
 
@@ -19,7 +20,7 @@ import uuid
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from types import FrameType
 from typing import Annotated, Any, Literal, cast
 
@@ -34,10 +35,12 @@ from fastapi.responses import (
 )
 from fastapi.staticfiles import StaticFiles
 from pydantic import ValidationError
+from starlette.types import Scope
 
 from . import config_examples
 from . import settings as settings_module
 from .config_models import (
+    AppDiskUsage,
     ChatRequest,
     CleanupGenerationMemoryRequest,
     ConversionResponse,
@@ -50,6 +53,8 @@ from .config_models import (
     GgufRecommendResponse,
     GgufSweepRequest,
     GgufSweepResponse,
+    GpuEnvironment,
+    GPUResource,
     InferenceConfig,
     InferenceEngine,
     KvDiskCleanupRequest,
@@ -77,7 +82,25 @@ from .inference.gguf_estimator import (
     apply_cli_args,
     gguf_memory_estimator,
 )
+from .inference.gpu_selection import (
+    GpuPlan,
+    GpuSelectionError,
+    TrainingGpuPlan,
+    cuda_visible_indexes,
+    engine_availability,
+    fine_tuning_issue,
+    gpu_indexes_for_llama_device,
+    native_accel,
+    plan_gpu_selection,
+    plan_training_gpus,
+    torch_accel,
+)
 from .inference.kv_disk_tier import DiskTierNotConfigured
+from .inference.llama_devices import (
+    LlamaDevicesResponse,
+    list_llama_devices,
+    resolve_llama_device,
+)
 from .inference.memory_estimator import memory_estimator
 from .inference.model_family import is_qwen35_family, read_model_arch, read_model_context_length
 from .model_deletion import delete_model_files, resolve_model_files_path
@@ -94,13 +117,18 @@ from .rag_manager import rag_manager
 from .remote_access import RemoteAccessMiddleware, is_local
 from .session_manager import session_manager
 from .settings import (
+    DEEPSPEED_NVME_DIR,
     DEFAULT_SYSTEM_PROMPT,
+    HF_HOME,
     LLAMA_SERVER_BINARY,
     LLAMA_SERVER_BINARY_SOURCE,
+    LOG_DIR,
     LOG_LEVEL,
     MAX_CONCURRENT_GENERATIONS,
     SERVICE_HOST,
     SERVICE_PORT,
+    STRATA_RUNTIME_DIR,
+    TRUSTA_ACCEL,
     UVICORN_ACCESS_LOG,
     UVICORN_RELOAD,
     UVICORN_RELOAD_EXCLUDES,
@@ -109,6 +137,7 @@ from .settings import (
     get_uvicorn_log_config,
 )
 from .training_manager import training_manager
+from .utils.app_disk_usage import StorageRoot, collect_app_disk_usage
 from .utils.conversion_manager import conversion_manager
 from .utils.openai_request_parser import (
     parse_openai_chat_request_payload,
@@ -219,7 +248,8 @@ _TOOL_CALL_THINKING_MIN_TOKENS = 2048
 # enable_thinking chat templates understand. Every other level asks for thinking:
 # the vocabulary keeps growing across clients (hermes alone adds "ultra" past
 # OpenAI's "max"), so naming the "on" levels would silently drop any new one.
-_REASONING_EFFORT_OFF = frozenset({"none", "minimal"})
+# "off" is Qwen4's own spelling; read as an "on" level it turned thinking on at high.
+_REASONING_EFFORT_OFF = frozenset({"none", "minimal", "off"})
 
 
 def _strata_amx_kwargs(request: Any) -> dict[str, Any]:  # noqa: ANN401 - any chat request model
@@ -243,6 +273,49 @@ def _enable_thinking_from_reasoning_effort(reasoning_effort: str | None) -> bool
 # asks for the most the core offers. The cost is that a model with a level above
 # "high" (DeepSeek V4's "max") is capped at high through this service.
 _FORWARDED_REASONING_EFFORTS = ("low", "medium", "high")
+
+
+def _strata_hint_kwargs(
+    request: OpenAIChatCompletionRequest, sent_messages: list[dict[str, Any]]
+) -> dict[str, Any]:
+    """
+    Strata cache hints to hand the generation call, as ``{"strata_hints": {...}}`` or ``{}``.
+
+    Only the async server path takes them (the payload builder sends them where
+    strata_tune goes). ``strata_prefix`` counts messages, and AST may rebuild the list (a
+    default system prompt, merged system turns, a capped session history), so it is forwarded
+    only when the messages sent match the request's up to the prefix's end; pinned at
+    the wrong message, it would hold a checkpoint no later request can reuse.
+    """
+    if not model_manager.uses_async_http():
+        return {}
+    hints: dict[str, Any] = {}
+    if request.strata_checkpoint is not None:
+        hints["strata_checkpoint"] = request.strata_checkpoint
+    prefix = request.strata_prefix
+    if prefix:
+
+        def _shape(messages: list[Any]) -> list[tuple[str, str]]:
+            out = []
+            for m in messages:
+                role = m.get("role") if isinstance(m, dict) else m.role
+                content = m.get("content") if isinstance(m, dict) else m.content
+                out.append((_normalize_openai_role(role), _extract_text_from_content(content)))
+            return out
+
+        asked, sent = _shape(request.messages), _shape(sent_messages)
+        if "messages" in prefix:
+            upto: int | None = prefix["messages"]
+        elif "message" in prefix:
+            upto = prefix["message"] + 1
+        else:  # {"tokens": N}: token positions hold only if nothing at all was rebuilt
+            upto = None
+        same = asked == sent if upto is None else len(sent) >= upto and asked[:upto] == sent[:upto]
+        if same:
+            hints["strata_prefix"] = prefix
+        else:
+            logger.info("strata_prefix %s dropped: AST rebuilt the messages it covers", prefix)
+    return {"strata_hints": hints} if hints else {}
 
 
 def _forwarded_reasoning_effort(reasoning_effort: str | None) -> str | None:
@@ -484,6 +557,10 @@ def _coerce_prompt_message(role: str, content: Any) -> dict[str, Any] | None:  #
     return {"role": role, "content": normalized_content}
 
 
+# Prompt messages taken from server-stored session history (3 exchanges).
+STORED_HISTORY_MESSAGES = 6
+
+
 def _session_history_to_prompt_messages(
     history: list[dict[str, Any]],
 ) -> tuple[list[str], list[dict[str, Any]]]:
@@ -598,6 +675,11 @@ def _build_openai_prompt_messages(
     effective_history_prompt: list[dict[str, Any]]
 
     if explicit_history:
+        # The client's own messages are sent in full, as OpenAI does: the client owns its
+        # context. A sliding window here moved the prompt start every turn, so Strata
+        # (whose cache reuses only an unchanged prefix) re-read the whole prompt from the
+        # 4th turn on: chat first token 809 vs 266 ms, a 1,000-token game prompt 2.4 vs
+        # 0.6 s. It also silently dropped history the client sent.
         effective_system_texts = explicit_system_texts
         effective_history_prompt = explicit_history_prompt
         if session_id:
@@ -607,6 +689,9 @@ def _build_openai_prompt_messages(
         effective_system_texts, effective_history_prompt = _session_history_to_prompt_messages(
             stored_history
         )
+        # History kept by the server grows with no client in control of it, so it stays
+        # capped at the last 3 exchanges.
+        effective_history_prompt = effective_history_prompt[-STORED_HISTORY_MESSAGES:]
     else:
         effective_system_texts = []
         effective_history_prompt = []
@@ -624,18 +709,13 @@ def _build_openai_prompt_messages(
             f"{system_instruction}\n\n{reference}" if system_instruction else reference
         )
 
-    recent_history = (
-        effective_history_prompt[-6:]
-        if len(effective_history_prompt) > 6
-        else effective_history_prompt
-    )
     # No system turn at all when there is nothing to say, rather than an empty one:
     # the chat template still renders an empty system block, which is exactly the
     # prompt drift this avoids.
     prompt_messages: list[dict[str, Any]] = (
         [{"role": "system", "content": system_instruction}] if system_instruction else []
     )
-    prompt_messages.extend(recent_history)
+    prompt_messages.extend(effective_history_prompt)
     prompt_messages.append(current_user_prompt)
     return prompt_messages, session_id, current_user_text
 
@@ -691,6 +771,15 @@ signal.signal(signal.SIGTERM, signal_handler)  # kill command
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     """Application lifecycle management."""
     logger.info("🚀 Starting LLM Service...")
+    service_cgroup = system_monitor.enable_service_cgroup()
+    if service_cgroup is not None:
+        logger.info("Resource accounting (scope=process) uses cgroup %s", service_cgroup)
+    else:
+        # Not an error: children reparented to init drop out of scope=process figures.
+        logger.info(
+            "Not in a trusta-ast-backend scope; scope=process follows the process tree "
+            "(start with scripts/linux/run_service.sh to get a dedicated scope)"
+        )
     # Name the llama binary and where it came from. setup_env records what it resolved in
     # .env, so "env/.env" means setup and the service agree by construction; anything else
     # means the service resolved it on its own and the two could differ.
@@ -787,11 +876,35 @@ FRONTEND_DIST = next(
     (p for p in _frontend_candidates if p and p.exists()),
     _frontend_base / "frontend" / "dist",
 )
+_REVALIDATE = {"Cache-Control": "no-cache"}
+
+
+class _FrontendFiles(StaticFiles):
+    """
+    The frontend build, with its pages marked to be checked again on every use.
+
+    index.html is the one file whose name never changes while its content does: it
+    names the hashed bundle to load. Sent with only an ETag and Last-Modified, a
+    webview (WebKitGTK, WebView2) is free to reuse its stored copy without asking, so
+    after an upgrade the window kept loading the old page -- and with it the old
+    bundle, which on one machine had no Strata panel at all -- even across a reboot.
+    "no-cache" still lets it keep the file; it just has to ask first, and a 304 is
+    cheap. The hashed files under /assets change name when they change, so they are
+    left alone.
+    """
+
+    async def get_response(self, path: str, scope: Scope) -> Response:
+        response = await super().get_response(path, scope)
+        if response.status_code in (200, 304) and PurePosixPath(path).suffix in ("", ".html"):
+            response.headers.update(_REVALIDATE)
+        return response
+
+
 if FRONTEND_DIST.exists():
     # html=True enables index.html serving on /frontend/ requests
     app.mount(
         "/frontend",
-        StaticFiles(directory=str(FRONTEND_DIST), html=True),
+        _FrontendFiles(directory=str(FRONTEND_DIST), html=True),
         name="frontend",
     )
     logger.info(f"✅ Frontend static mounted: {FRONTEND_DIST}")
@@ -849,10 +962,12 @@ async def frontend_spa_fallback(full_path: str) -> FileResponse:
         raise HTTPException(status_code=404, detail="Frontend build not found")
     candidate = FRONTEND_DIST / full_path
     if candidate.is_file():
-        return FileResponse(str(candidate))
+        return FileResponse(
+            str(candidate), headers=_REVALIDATE if candidate.suffix == ".html" else None
+        )
     index_file = FRONTEND_DIST / "index.html"
     if index_file.is_file():
-        return FileResponse(str(index_file))
+        return FileResponse(str(index_file), headers=_REVALIDATE)
     raise HTTPException(status_code=404, detail="index.html not found in dist")
 
 
@@ -1262,6 +1377,193 @@ def _differing_load_fields(current: InferenceConfig, requested: InferenceConfig)
     return [name for name, value in wanted.items() if loaded.get(name) != value]
 
 
+def _strata_backend() -> str | None:
+    """The installed Strata engine's build ("cuda"/"sycl"), else the one a first load installs."""
+    from .inference.engines.strata_engine import engine_backend, engine_build_info, gpu_backend
+
+    return engine_backend() if engine_build_info() else gpu_backend()
+
+
+def _uuid_to_index() -> dict[str, int]:
+    """nvidia-smi's GPU UUID -> index, for a CUDA_VISIBLE_DEVICES that names GPUs by UUID."""
+    return {uuid: index for index, uuid in system_monitor._get_nvidia_smi_gpu_uuid_map().items()}
+
+
+def _annotate_gpu_engines(resource: GPUResource) -> GPUResource:
+    """
+    The spec-mode GPU list with what each card is to the engines of this environment.
+
+    Blocking: it may start llama-server to read its device list (cached for seconds). A failure
+    here leaves the list as it was rather than failing /system/resources, which also serves
+    monitoring.
+    """
+    try:
+        engines = supported_engines()
+        accel = torch_accel(TRUSTA_ACCEL)
+        listing = list_llama_devices(None)
+        strata = _strata_backend() if InferenceEngine.STRATA in engines else None
+        env = dict(os.environ)
+        training = training_support()
+        result = engine_availability(
+            resource.gpus,
+            engines=engines,
+            accel=accel,
+            env=env,
+            uuid_to_index=_uuid_to_index,
+            llama_devices=listing.devices if listing.available else None,
+            llama_probe_error=listing.error,
+            strata_backend=strata,
+        )
+    except Exception as e:
+        logger.warning(f"Could not work out which engines can use each GPU: {e}")
+        return resource
+    annotated = resource.model_copy(deep=True)
+    for gpu in annotated.gpus:
+        gpu.native_accel = native_accel(gpu)
+        gpu.engines = result.engines.get(gpu.index, [])
+        gpu.engine_issues = result.issues.get(gpu.index, {})
+        device = result.llama.get(gpu.index)
+        gpu.llama_device = device.id if device else None
+        gpu.llama_backend = device.backend if device else None
+        gpu.fine_tuning_issue = (
+            training.reason
+            if not training.supported
+            else fine_tuning_issue(
+                gpu, annotated.gpus, accel=accel, env=env, uuid_to_index=_uuid_to_index
+            )
+        )
+        gpu.fine_tuning = gpu.fine_tuning_issue is None
+    annotated.environment = GpuEnvironment(
+        accel=accel,
+        engines=[e.value for e in engines],
+        llama_backends=(
+            sorted({d.backend for d in listing.devices}) if listing.available else None
+        ),
+        llama_error=listing.error,
+        strata_backend=strata,
+    )
+    annotated.default_gpu_indexes = result.defaults
+    annotated.selection_rules = result.rules
+    return annotated
+
+
+def _resolve_gpu_plan(config: InferenceConfig) -> GpuPlan | None:
+    """gpu_indexes as the load's engine takes it (blocking: it reads the hardware)."""
+    gpus = list(system_monitor.get_gpu_resource("spec").gpus)
+    llama_devices = None
+    probe_error = None
+    if config.engine == InferenceEngine.LLAMA_SERVER:
+        listing = list_llama_devices(config.llama_server_binary)
+        llama_devices = listing.devices if listing.available else None
+        probe_error = listing.error
+    return plan_gpu_selection(
+        config,
+        gpus,
+        accel=torch_accel(TRUSTA_ACCEL),
+        env=dict(os.environ),
+        uuid_to_index=_uuid_to_index,
+        llama_devices=llama_devices,
+        llama_probe_error=probe_error,
+        strata_backend=_strata_backend() if config.engine == InferenceEngine.STRATA else None,
+    )
+
+
+async def _apply_gpu_selection(config: InferenceConfig) -> tuple[InferenceConfig, GpuPlan | None]:
+    """
+    The config a load with gpu_indexes runs with, and the plan the worker gets; 4xx when the
+    engine cannot honour the selection.
+
+    Decided here, at the API entry, so a selection an engine cannot run (two vendors for one
+    torch build, several GPUs for Strata, a card llama-server does not list) is a 400 that
+    says so, not a failure minutes later inside the worker. Fields the engines already read
+    (llama_server_device, vllm_tensor_parallel_size) are filled in from the selection, so
+    the rest of the load, the memory checks included, sees the same cards.
+    """
+    if config.gpu_indexes is None:
+        return config, None
+    try:
+        plan = await asyncio.to_thread(_resolve_gpu_plan, config)
+    except GpuSelectionError as e:
+        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    if plan is None:
+        return config, None
+    if plan.config_updates:
+        config = config.model_copy(update=plan.config_updates)
+    return config, plan
+
+
+def _llama_gpu_devices(config: InferenceConfig) -> list[dict[str, Any]] | None:
+    """
+    For /inference/status: the GPUs a llama_server load pinned without gpu_indexes runs on.
+
+    The --device may come from the request or from the Intel default; either way a page reload
+    should show its card. Best effort: an id that matches no listed GPU reports nothing.
+    """
+    device = config.llama_server_device
+    if not device:
+        return None
+    try:
+        listing = list_llama_devices(config.llama_server_binary)
+        if not listing.available:
+            return None
+        gpus = list(system_monitor.get_gpu_resource("spec").gpus)
+        indexes = gpu_indexes_for_llama_device(
+            device,
+            gpus,
+            listing.devices,
+            cuda_visible_indexes(dict(os.environ), _uuid_to_index),
+        )
+        if not indexes:
+            return None
+        by_index = {g.index: g for g in gpus}
+        ids = {d.id.lower(): d.id for d in listing.devices}
+        return [
+            {
+                "index": i,
+                "vendor": by_index[i].vendor,
+                "name": by_index[i].name,
+                "engine_device": engine_id,
+            }
+            for i, engine_id in zip(
+                indexes,
+                [ids.get(t.strip().lower(), t.strip()) for t in device.split(",") if t.strip()],
+                strict=False,
+            )
+        ]
+    except Exception:
+        logger.debug("Could not tell which GPUs llama_server_device names", exc_info=True)
+        return None
+
+
+async def _apply_llama_device_policy(config: InferenceConfig) -> InferenceConfig:
+    """
+    The config a llama_server load should run with: a device that does not exist is refused,
+    and with none named the Intel card is chosen where the machine was set up for it.
+
+    Before the memory checks, so the budget and the launch agree on the card. A failure of the
+    probe itself never stops a load: it is logged and the config goes through as it came.
+    """
+    try:
+        policy = await asyncio.to_thread(
+            resolve_llama_device,
+            config.llama_server_device,
+            config.llama_server_extra_args,
+            config.llama_server_binary,
+        )
+    except Exception:
+        logger.warning("Could not check llama_server_device; loading as asked", exc_info=True)
+        return config
+    if policy.error:
+        raise HTTPException(status_code=400, detail=policy.error)
+    if policy.source == "default" and policy.device:
+        logger.info(
+            f"No llama_server_device given; using {policy.device}, the card this machine was "
+            "set up for (TRUSTA_ACCEL=xpu)"
+        )
+        return config.model_copy(update={"llama_server_device": policy.device})
+    return config
+
+
 @app.post("/inference/load_model")
 async def load_model(
     config: Annotated[
@@ -1282,6 +1584,10 @@ async def load_model(
     engine = engine_support(config.engine)
     if not engine.supported:
         raise HTTPException(status_code=501, detail=engine.reason)
+
+    config, gpu_plan = await _apply_gpu_selection(config)
+    if config.engine == InferenceEngine.LLAMA_SERVER:
+        config = await _apply_llama_device_policy(config)
 
     try:
         logger.info(f"Loading model request: {config.model_name}")
@@ -1328,7 +1634,15 @@ async def load_model(
 
         # Staged loading: set the config immediately, load the actual weights in a background process
         try:
-            model_manager.start_loading(config)
+            if gpu_plan is not None:
+                model_manager.start_loading(
+                    config, gpu_selection=gpu_plan.for_worker(), gpu_devices=gpu_plan.devices
+                )
+            elif config.engine == InferenceEngine.LLAMA_SERVER and config.llama_server_device:
+                devices = await asyncio.to_thread(_llama_gpu_devices, config)
+                model_manager.start_loading(config, gpu_devices=devices)
+            else:
+                model_manager.start_loading(config)
         except ValueError as ve:
             # Config validation error (e.g. quantization limits) -> 400
             raise HTTPException(status_code=400, detail=str(ve)) from ve
@@ -1766,6 +2080,10 @@ async def check_gguf_config(
     Returns:
         Whether it fits, the memory breakdown, and a suggested configuration if it does not
     """
+    # The device the load will use, decided as load_model decides it, so the verdict is about
+    # the card the model would land on.
+    config, _ = await _apply_gpu_selection(config)
+    config = await _apply_llama_device_policy(config)
     try:
         # Resolve exactly as the engine will at launch. Note this follows symlinks, so a
         # HuggingFace-cached GGUF lands on an extension-less blob file; the file is
@@ -1820,8 +2138,12 @@ async def check_gguf_config(
         budgets = gguf_memory_estimator.resolve_budgets(
             gpu_budget_mib,
             host_budget_mib,
-            1 if config.llama_server_device else None,
+            # One per pinned device: several (gpu_indexes, or CUDA0,CUDA1) pool their cards.
+            len([t for t in config.llama_server_device.split(",") if t.strip()])
+            if config.llama_server_device
+            else None,
             config.llama_server_device,
+            llama_binary=config.llama_server_binary,
         )
         shared_pool = bool(budgets.get("gpu_budget_is_shared_memory"))
         if shared_pool:
@@ -2134,6 +2456,15 @@ async def plan_gguf_settings(
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
+def _registered_local_gguf(name: str) -> str | None:
+    """The file of a registered GGUF model that `name` (its name or label) refers to."""
+    for item in model_registry.list_models().get("llama_gguf_models", []):
+        path = item.get("model_path")
+        if name in (item.get("model_name"), item.get("label")) and path and Path(path).is_file():
+            return str(path)
+    return None
+
+
 @app.get("/inference/estimate_memory/{model_name}")
 async def estimate_memory_by_name(
     model_name: str,
@@ -2151,6 +2482,28 @@ async def estimate_memory_by_name(
         from urllib.parse import unquote
 
         decoded_model_name = unquote(model_name)
+
+        # A GGUF model on this machine has no HF config to read, so the estimator below
+        # can only answer "Cannot determine the model size" for it. Its tensor table is on
+        # disk: use the GGUF estimator, at the context length asked for (F-0094).
+        gguf_path = _registered_local_gguf(decoded_model_name)
+        if gguf_path is not None:
+            gguf_result = await asyncio.to_thread(
+                gguf_memory_estimator.estimate,
+                gguf_path,
+                n_ctx=sequence_length,
+                include_per_layer=False,
+            )
+            if "error" in gguf_result:
+                raise HTTPException(status_code=400, detail=gguf_result)
+            gguf_result["estimator"] = "gguf"
+            gguf_result["model_path"] = gguf_path
+            gguf_result.setdefault("notes", []).append(
+                "Estimated from the GGUF file with llama.cpp defaults (-ngl -1, f16 KV "
+                "cache); quantization and batch_size do not apply. Use "
+                "POST /inference/estimate_memory/gguf to set the llama-server options."
+            )
+            return gguf_result
 
         # Off the event loop for the same reason as the POST variant above.
         result = await asyncio.to_thread(
@@ -2322,6 +2675,18 @@ async def openai_chat_completions(http_request: Request) -> JSONResponse | Strea
         if error_code is not None:
             payload["error"]["code"] = error_code
         return payload
+
+    def _stream_error(exc: BaseException) -> dict[str, Any]:
+        """
+        The SSE error event for a failed generation.
+
+        A stream has already answered 200, so a request the engine server refused
+        (upstream_status, F-0093) cannot get its 4xx; the event says it was the
+        request instead of the service, as OpenAI's own errors do.
+        """
+        if getattr(exc, "upstream_status", None) is not None:
+            return _build_openai_stream_error(str(exc), error_type="invalid_request_error")
+        return _build_openai_stream_error(str(exc))
 
     def _should_include_stream_usage() -> bool:
         stream_options = request.stream_options
@@ -2500,6 +2865,10 @@ async def openai_chat_completions(http_request: Request) -> JSONResponse | Strea
             "tools": request.tools,
             "tool_choice": _normalize_tool_choice_for_backend(request.tool_choice),
             "request_id": backend_request_id,
+            # An agent's request always carries tools, so without this the AMX switch it asked
+            # for was dropped here and Strata kept its start-up setting.
+            **_strata_amx_kwargs(request),
+            **_strata_hint_kwargs(request, passthrough_messages),
         }
 
         if not request.stream:
@@ -2511,6 +2880,11 @@ async def openai_chat_completions(http_request: Request) -> JSONResponse | Strea
                     kind, payload = "error", exc
 
             if kind == "error":
+                # An agent's request always carries tools, so without this the engine's
+                # 400 for a prompt over n_ctx still reached it as a 500 (F-0093).
+                upstream_status = getattr(payload, "upstream_status", None)
+                if upstream_status is not None:
+                    raise HTTPException(status_code=upstream_status, detail=str(payload))
                 raise HTTPException(status_code=500, detail=str(payload))
 
             internal_resp = payload
@@ -2733,7 +3107,7 @@ async def openai_chat_completions(http_request: Request) -> JSONResponse | Strea
                 except RuntimeError as exc:
                     logger.warning("OpenAI tool passthrough stream backend error: %s", exc)
                     _stop_backend_generation()
-                    yield f"data: {json.dumps(_build_openai_stream_error(str(exc)))}\n\n"
+                    yield f"data: {json.dumps(_stream_error(exc))}\n\n"
                     return
                 except Exception as exc:
                     logger.exception("OpenAI tool passthrough stream exception: %s", exc)
@@ -2753,6 +3127,20 @@ async def openai_chat_completions(http_request: Request) -> JSONResponse | Strea
         )
 
     if _has_tooling_payload():
+        # Nothing loaded is a different answer from "this engine cannot do tools":
+        # after an unload, status still reports engine=transformers, so the check below
+        # blamed the engine for what was a missing model -- and a caller that reads 400
+        # as permanent (Hermes) gave up the turn, though the model comes back when
+        # whoever borrowed the GPU is done (F-0126). 503: not now, ask again.
+        if not model_manager.is_loaded():
+            raise HTTPException(
+                status_code=503,
+                detail=(
+                    "Model not loaded. Please load a model first using "
+                    "/inference/load_model (it may be unloaded for the moment, for "
+                    "example while the GPU is lent to another program)"
+                ),
+            )
         # The transformers worker path has no tool-calling support: `tools` is
         # dropped by validate_and_prepare_params and never reaches
         # apply_chat_template, so the model cannot even see the tools and its
@@ -2806,6 +3194,7 @@ async def openai_chat_completions(http_request: Request) -> JSONResponse | Strea
                 "reasoning_effort": _forwarded_reasoning_effort(request.reasoning_effort),
                 "request_id": backend_request_id,
                 **_strata_amx_kwargs(request),
+                **_strata_hint_kwargs(request, prompt_messages),
             }
             try:
                 try:
@@ -2823,6 +3212,12 @@ async def openai_chat_completions(http_request: Request) -> JSONResponse | Strea
 
         if kind == "error":
             error_str = str(payload)
+            # The engine server said the request was wrong (400/413/422): pass that on,
+            # so a caller can tell "my prompt is too long" from "the service broke". Ahead
+            # of the OOM test below, whose substring "oom" also matches "room" (F-0093).
+            upstream_status = getattr(payload, "upstream_status", None)
+            if upstream_status is not None:
+                raise HTTPException(status_code=upstream_status, detail=error_str)
             is_oom = (
                 "out of memory" in error_str.lower()
                 or "oom" in error_str.lower()
@@ -2918,6 +3313,7 @@ async def openai_chat_completions(http_request: Request) -> JSONResponse | Strea
                 "reasoning_effort": _forwarded_reasoning_effort(request.reasoning_effort),
                 "request_id": backend_request_id,
                 **_strata_amx_kwargs(request),
+                **_strata_hint_kwargs(request, prompt_messages),
             }
 
             try:
@@ -3024,7 +3420,7 @@ async def openai_chat_completions(http_request: Request) -> JSONResponse | Strea
                 raise
             except Exception as exc:
                 logger.exception("OpenAI compatibility stream exception: %s", exc)
-                yield f"data: {json.dumps(_build_openai_stream_error(str(exc)))}\n\n"
+                yield f"data: {json.dumps(_stream_error(exc))}\n\n"
                 return
             finally:
                 _unbind_worker_request(backend_request_id)
@@ -3100,6 +3496,21 @@ async def rag_search(q: str, k: int = 3) -> JSONResponse:
 # ==================== Training Endpoints ====================
 
 
+def _resolve_training_gpu_plan(config: TrainingConfig) -> TrainingGpuPlan | None:
+    """The cards a fine-tuning run trains on (blocking: it reads the hardware)."""
+    if config.gpu_indexes is None and config.num_gpus <= 1:
+        return None
+    return plan_training_gpus(
+        config.gpu_indexes,
+        config.num_gpus,
+        list(system_monitor.get_gpu_resource("spec").gpus),
+        num_gpus_given="num_gpus" in config.model_fields_set,
+        accel=torch_accel(TRUSTA_ACCEL),
+        env=dict(os.environ),
+        uuid_to_index=_uuid_to_index,
+    )
+
+
 @app.post("/training/start")
 async def start_training(
     config: Annotated[
@@ -3126,6 +3537,17 @@ async def start_training(
             logger.warning(f"Refused training request: {deepspeed.reason}")
             raise HTTPException(status_code=501, detail=deepspeed.reason)
 
+    # Which cards, decided here like a load's gpu_indexes: a selection the run cannot honour,
+    # or more GPUs than this service may use, is a 400 now rather than a deepspeed failure (or
+    # a run on cards CUDA_VISIBLE_DEVICES kept the service away from) minutes later.
+    try:
+        gpu_plan = await asyncio.to_thread(_resolve_training_gpu_plan, config)
+    except GpuSelectionError as e:
+        logger.warning(f"Refused training request: {e}")
+        raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    if gpu_plan is not None and gpu_plan.num_gpus != config.num_gpus:
+        config = config.model_copy(update={"num_gpus": gpu_plan.num_gpus})
+
     try:
         logger.info(f"Starting training request: {config.model_name} with method {config.method}")
 
@@ -3141,7 +3563,9 @@ async def start_training(
             logger.warning("Inference model is loaded. Consider unloading it before training.")
 
         # Start training
-        result = training_manager.start_training(config)
+        result = training_manager.start_training(
+            config, gpu=gpu_plan.for_worker() if gpu_plan else None
+        )
 
         response: dict[str, Any] = {
             "status": "success",
@@ -3243,6 +3667,10 @@ async def get_training_log(job_id: str, since: int = 0) -> TrainingLogEventsResp
     return TrainingLogEventsResponse(job_id=job_id, cursor=cursor, events=events)
 
 
+# How long the log stream waits after a terminal event for the worker to finish writing.
+TRAINING_LOG_DRAIN_SECONDS = 10.0
+
+
 @app.get("/training/{job_id}/log/stream", response_model=None)
 async def stream_training_log(job_id: str, request: Request, since: int = 0) -> StreamingResponse:
     """
@@ -3250,9 +3678,15 @@ async def stream_training_log(job_id: str, request: Request, since: int = 0) -> 
 
     Emits the backlog first, then tails new events as they are appended. Each
     event carries its `seq` as the SSE id so a client can resume with
-    `Last-Event-ID` / `?since=`. Closes on a terminal event or client disconnect.
+    `Last-Event-ID` / `?since=`. Closes once the worker has finished writing after a terminal
+    event (see TRAINING_LOG_DRAIN_SECONDS), or on client disconnect.
     """
-    from .training.core.job_logger import is_terminal_event, job_log_dir, read_events
+    from .training.core.job_logger import (
+        is_terminal_event,
+        job_log_dir,
+        read_events,
+        read_meta,
+    )
 
     _validate_job_id(job_id)
     if not job_log_dir(job_id).exists():
@@ -3269,6 +3703,11 @@ async def stream_training_log(job_id: str, request: Request, since: int = 0) -> 
     async def event_gen() -> AsyncIterator[str]:
         last_seq = since
         ticks_since_data = 0
+        # Set once a terminal event has gone out. The worker still writes after it -- the
+        # memory usage summary comes last, in its `finally` -- so the stream stays open
+        # until the log is marked closed, or for TRAINING_LOG_DRAIN_SECONDS at most: a
+        # worker that died never closes it (F-0098).
+        drain_until: float | None = None
         while True:
             if await request.is_disconnected():
                 break
@@ -3282,8 +3721,19 @@ async def stream_training_log(job_id: str, request: Request, since: int = 0) -> 
                         f"event: {ev.get('type', 'message')}\n"
                         f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
                     )
-                    if is_terminal_event(ev):
-                        return
+                    if is_terminal_event(ev) and drain_until is None:
+                        drain_until = time.monotonic() + TRAINING_LOG_DRAIN_SECONDS
+            elif drain_until is not None:
+                meta = await asyncio.to_thread(read_meta, job_id) or {}
+                recently_written = (
+                    time.time() - float(meta.get("updated_at") or 0)
+                ) < TRAINING_LOG_DRAIN_SECONDS
+                if (
+                    meta.get("log_closed_at")
+                    or time.monotonic() >= drain_until
+                    or not recently_written
+                ):
+                    return
             else:
                 ticks_since_data += 1
                 if ticks_since_data % 15 == 0:
@@ -3707,9 +4157,59 @@ async def delete_model(
 # ==================== System Resource Endpoints ====================
 
 
+def _app_storage_roots() -> list[StorageRoot]:
+    """
+    Where the service's own data lives, most specific category first.
+
+    Models are found the way deletion finds them, so the size shown is what deleting
+    the model frees. One addition: a model registered by Hub id alone lives in
+    HF_HOME/hub/models--Org--Repo, which deletion's fallback does not look under.
+    """
+    hub = Path(HF_HOME) / "hub"
+    roots: list[StorageRoot] = []
+    for item in model_registry.entries_with_type():
+        path = resolve_model_files_path(item, log=False)
+        if item["type"] != "finetuned" and (path is None or not Path(path).is_absolute()):
+            repo = str(item.get("base_model_name") or "")
+            if "/" in repo and not Path(repo).is_absolute():
+                path = str(hub / ("models--" + repo.replace("/", "--")))
+        if path:
+            roots.append(StorageRoot("models", path, item.get("label")))
+
+    roots.append(StorageRoot("offload", DEEPSPEED_NVME_DIR))
+    config = model_manager.config
+    if config is not None and config.vllm_kv_offloading_disk_path:
+        roots.append(StorageRoot("offload", config.vllm_kv_offloading_disk_path))
+    roots.append(StorageRoot("runtime", STRATA_RUNTIME_DIR))
+    roots.append(StorageRoot("runtime", str(LOG_DIR)))
+    return roots
+
+
+def _measure_app_disk_usage() -> AppDiskUsage:
+    """Disk space of the service's data plus what its process tree holds open."""
+    return collect_app_disk_usage(_app_storage_roots(), system_monitor._get_process_tree_pids())
+
+
+@app.get("/system/llama-devices")
+async def get_llama_devices(binary: str | None = None) -> LlamaDevicesResponse:
+    """
+    The devices llama-server offers to ``--device`` (``CUDA0``, ``Vulkan1``), as it reports them.
+
+    These are the values ``llama_server_device`` takes. They are not the indexes of
+    ``/system/resources``: a Vulkan build numbers every adapter it can see, NVIDIA's included.
+    ``suggested_device`` is the one that matches the accelerator this machine was set up
+    for, when an unpinned load would pick a different card.
+
+    Starts the binary to ask, so an unreachable or missing binary is reported in the body
+    (``available: false``) rather than as an HTTP error. ``binary`` asks about another build
+    than the default, the same override a load request carries.
+    """
+    return await asyncio.to_thread(list_llama_devices, binary)
+
+
 @app.get("/system/resources")
 async def get_system_resources(
-    mode: str = "spec", disk_path: str = "/", calc_size: bool = False
+    mode: str = "spec", disk_path: str = "/", calc_size: bool = False, scope: str = "system"
 ) -> SystemResourcesResponse:
     """
     Query system resources (CPU/RAM/GPU/DISK).
@@ -3718,11 +4218,26 @@ async def get_system_resources(
 
     Optional parameters:
     - disk_path: the disk path to query (default "/")
+
+    In spec mode every GPU the OS reports is listed, and each says which engines of the
+    environment this backend runs in can load on it (``engines``), why the others cannot
+    (``engine_issues``) and which environment its vendor needs (``native_accel``).
+    ``gpu.environment``, ``gpu.default_gpu_indexes`` and ``gpu.selection_rules`` give the
+    rest a GPU picker needs. The environment is read-only here: it is set where the backend
+    is deployed.
+    - scope: in usage mode, "system" (default) reports the whole machine; "process"
+      reports DRAM and GPU memory held by this service and its child processes only
+      (engine servers, inference workers, training launchers). The response keys are
+      the same either way, and disk.app is added: the space the service's own data
+      takes (registered models, offload tiers, runtime files, files its tree has open).
     """
     try:
         # Validate mode
         if mode not in ["spec", "usage"]:
             raise HTTPException(status_code=400, detail="mode must be 'spec' or 'usage'")
+        if scope not in ["system", "process"]:
+            raise HTTPException(status_code=400, detail="scope must be 'system' or 'process'")
+        by_process = scope == "process"
 
         # calc_size triggers a recursive os.walk; block OS system directories
         # that are never valid data/model paths to prevent filesystem enumeration.
@@ -3740,15 +4255,34 @@ async def get_system_resources(
         # All three shell out (powershell / lscpu / nvidia-smi) or walk the filesystem, so none
         # of them may run on the event loop: a blocking call here stalls every other request,
         # including in-flight token streams. Measured on one dev box: cpu ~950ms, gpu ~1850ms.
-        cpu_res = await asyncio.to_thread(system_monitor.get_cpu_resource, mode)
-        gpu_res = await asyncio.to_thread(system_monitor.get_gpu_resource, mode)
+        cpu_res = await asyncio.to_thread(
+            system_monitor.get_cpu_resource, mode, force_by_process=by_process
+        )
+        gpu_res = await asyncio.to_thread(
+            system_monitor.get_gpu_resource, mode, force_by_process=by_process
+        )
+        if mode == "spec":
+            gpu_res = await asyncio.to_thread(_annotate_gpu_engines, gpu_res)
         # calc_size triggers a recursive os.walk
         disk_res = await asyncio.to_thread(
             system_monitor.get_disk_resource, path=disk_path, calc_size=calc_size, mode=mode
         )
+        if by_process and mode == "usage":
+            # Disk is the one resource a process does not hold directly, so the
+            # machine-wide mounts stay as they are and the service's share is added.
+            try:
+                disk_res.app = await asyncio.to_thread(_measure_app_disk_usage)
+            except Exception as e:
+                logger.warning(f"Could not measure the service's disk usage: {e}")
 
         return SystemResourcesResponse(
             mode=mode,
+            scope=scope,
+            process_source=(
+                ("cgroup" if system_monitor.service_cgroup is not None else "process_tree")
+                if by_process
+                else None
+            ),
             timestamp=datetime.now().isoformat() + "Z",
             cpu=cpu_res,
             gpu=gpu_res,

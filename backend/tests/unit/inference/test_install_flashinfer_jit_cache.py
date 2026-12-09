@@ -82,6 +82,31 @@ def test_cuda_tag_comes_from_torchs_local_label(jit, monkeypatch):
     assert jit.cuda_tag() is None
 
 
+def test_jit_cache_tag_follows_flashinfers_own_rule(jit):
+    """Newest published CUDA with torch's major, not newer than torch's; there is no cu132."""
+    assert jit.jit_cache_tag("cu130") == "cu130"
+    assert jit.jit_cache_tag("cu132") == "cu130"
+    assert jit.jit_cache_tag("cu134") == "cu134"
+    assert jit.jit_cache_tag("cu135") == "cu134"
+    assert jit.jit_cache_tag("cu129") == "cu129"
+    assert jit.jit_cache_tag("cu128") is None
+    assert jit.jit_cache_tag("rocm") is None
+
+
+def test_a_cu132_torch_gets_the_cu130_kernels(jit, machine):
+    """torch 2.15 is cu132 only; asking the cu132 index failed and left every kernel to compile."""
+    machine["installed"]["torch"] = "2.15.0+cu132"
+    machine["installed"]["flashinfer-python"] = "0.7.6.post1"
+    assert jit.main([]) == jit.EXIT_OK
+    assert machine["calls"] == [("install", "https://flashinfer.ai/whl/cu130", "0.7.6.post1+cu130", ["sm120f"])]
+
+
+def test_a_cuda_with_no_published_kernels_compiles_on_first_use(jit, machine):
+    machine["installed"]["torch"] = "2.9.0+cu128"
+    assert jit.main([]) == jit.EXIT_COMPILES
+    assert machine["calls"] == []
+
+
 def test_installs_the_shim_and_the_gpus_provider_at_flashinferos_version(jit, machine):
     assert jit.main([]) == jit.EXIT_OK
     assert machine["calls"] == [("install", "https://flashinfer.ai/whl/cu130", "0.7.0.post1+cu130", ["sm120f"])]

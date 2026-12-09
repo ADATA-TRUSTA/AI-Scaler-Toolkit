@@ -123,6 +123,58 @@ def test_non_stream_async_error_maps_500_and_oom_507(monkeypatch):
     assert detail["is_oom"] is True
 
 
+def test_non_stream_upstream_client_error_is_passed_on(monkeypatch):
+    """A request the engine refused as too long is a 400, not a 500 (F-0093)."""
+    _mark_loaded(monkeypatch)
+    monkeypatch.setattr("service.app.model_manager.uses_async_http", lambda: True)
+
+    async def _too_long(**kwargs):
+        # "room" contains "oom": this used to be mistaken for an out-of-memory 507 as well.
+        err = RuntimeError("Error code: 400 - exceed_context_size_error, no room")
+        err.upstream_status = 400
+        raise err
+
+    monkeypatch.setattr("service.app.model_manager.agenerate", _too_long)
+    resp = client.post("/v1/chat/completions", json=_body())
+    assert resp.status_code == 400
+    assert "exceed_context_size_error" in resp.json()["detail"]
+
+
+def test_non_stream_without_an_upstream_verdict_stays_500(monkeypatch):
+    _mark_loaded(monkeypatch)
+    monkeypatch.setattr("service.app.model_manager.uses_async_http", lambda: True)
+
+    async def _broken(**kwargs):
+        err = RuntimeError("backend failure")
+        err.upstream_status = None
+        raise err
+
+    monkeypatch.setattr("service.app.model_manager.agenerate", _broken)
+    assert client.post("/v1/chat/completions", json=_body()).status_code == 500
+
+
+_TOOLS = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object"}}}]
+
+
+def test_tools_request_with_no_model_loaded_is_503(monkeypatch):
+    """Not 'the transformers engine cannot do tools': nothing is loaded (F-0126)."""
+    monkeypatch.setattr("service.app.model_manager.is_loaded", lambda: False)
+    monkeypatch.setattr("service.app.model_manager.uses_async_http", lambda: False)
+
+    resp = client.post("/v1/chat/completions", json=_body(tools=_TOOLS))
+    assert resp.status_code == 503
+    assert "Model not loaded" in resp.json()["detail"]
+
+
+def test_tools_request_on_a_loaded_transformers_model_is_still_400(monkeypatch):
+    _mark_loaded(monkeypatch, engine="transformers")
+    monkeypatch.setattr("service.app.model_manager.uses_async_http", lambda: False)
+
+    resp = client.post("/v1/chat/completions", json=_body(tools=_TOOLS))
+    assert resp.status_code == 400
+    assert "transformers engine" in resp.json()["detail"]
+
+
 # ------------------------------ stream passthrough ------------------------------
 def test_stream_async_chunk_passthrough_and_usage(monkeypatch):
     _mark_loaded(monkeypatch)
@@ -362,3 +414,86 @@ def test_concurrent_mixed_stream_and_non_stream(monkeypatch):
             if other != marker:
                 assert other not in text, f"cross-talk: {other} leaked into {marker}"
     assert state["max_active"] >= 2, "requests never overlapped"
+
+
+# ------------------------------ Strata cache hints ------------------------------
+def _capture_async(monkeypatch, engine="strata"):
+    _mark_loaded(monkeypatch, engine=engine)
+    monkeypatch.setattr("service.app.model_manager.uses_async_http", lambda: True)
+    seen = {}
+
+    async def _fake_agenerate(**kwargs):
+        seen.update(kwargs)
+        return {"result": "ok"}
+
+    monkeypatch.setattr("service.app.model_manager.agenerate", _fake_agenerate)
+    return seen
+
+
+_CONVO = [
+    {"role": "system", "content": "sys"},
+    {"role": "user", "content": "q1"},
+    {"role": "assistant", "content": "a1"},
+    {"role": "user", "content": "q2"},
+]
+
+
+def test_strata_hints_reach_the_generation_call(monkeypatch):
+    seen = _capture_async(monkeypatch)
+    body = {
+        "model": "demo",
+        "messages": _CONVO,
+        "strata_checkpoint": False,
+        "strata_prefix": {"message": 1, "chars": 2},
+    }
+    assert client.post("/v1/chat/completions", json=body).status_code == 200
+    assert seen["strata_hints"] == {
+        "strata_checkpoint": False,
+        "strata_prefix": {"message": 1, "chars": 2},
+    }
+
+
+def test_strata_prefix_dropped_when_ast_adds_a_system_prompt(monkeypatch):
+    # No system turn in the request: AST prepends its default one, so message indices
+    # shift by one and a prefix counted on the request would pin the wrong place.
+    monkeypatch.setattr("service.app.DEFAULT_SYSTEM_PROMPT", "default system")
+    seen = _capture_async(monkeypatch)
+    body = {
+        "model": "demo",
+        "messages": _CONVO[1:],
+        "strata_checkpoint": False,
+        "strata_prefix": {"messages": 1},
+    }
+    assert client.post("/v1/chat/completions", json=body).status_code == 200
+    assert seen["strata_hints"] == {"strata_checkpoint": False}
+
+
+def test_no_strata_hints_when_none_were_asked_for(monkeypatch):
+    seen = _capture_async(monkeypatch)
+    assert client.post("/v1/chat/completions", json=_body()).status_code == 200
+    assert "strata_hints" not in seen
+
+
+def test_worker_path_never_gets_strata_hints(monkeypatch):
+    _mark_loaded(monkeypatch, engine="transformers")
+    monkeypatch.setattr("service.app.model_manager.uses_async_http", lambda: False)
+    seen = {}
+
+    def _fake_generate(**kwargs):
+        seen.update(kwargs)
+        return {"result": "ok"}
+
+    monkeypatch.setattr("service.app.model_manager.generate", _fake_generate)
+    resp = client.post("/v1/chat/completions", json=_body(strata_checkpoint=False))
+    assert resp.status_code == 200
+    assert "strata_hints" not in seen
+
+
+@pytest.mark.parametrize(
+    "prefix",
+    [{"messages": 0}, {"message": 1}, {"tokens": 4, "messages": 1}, {"messages": "2"}, {"tokens": True}],
+)
+def test_malformed_strata_prefix_is_rejected(monkeypatch, prefix):
+    _capture_async(monkeypatch)
+    resp = client.post("/v1/chat/completions", json=_body(strata_prefix=prefix))
+    assert resp.status_code == 422

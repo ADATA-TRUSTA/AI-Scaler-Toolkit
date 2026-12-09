@@ -25,6 +25,10 @@
 #                             which downloads about 76 GB unless --gguf-dir names the files)
 #   TRUSTA_STRATA_GGUF_DIR    the model's GGUF files already on disk: setup's --gguf-dir, as one
 #                             argument (a path may hold spaces, which _SETUP_ARGS splits on)
+#   TRUSTA_STRATA_CUSTOM_LABEL  setup's --custom-label, as one argument: the model files are the
+#                             person's own (a fine-tune), installed under this name
+#   TRUSTA_STRATA_GGUF_FILES  setup's --gguf-file ROLE=PATH, one per line (Qwen4-35B-A3B's own
+#                             files under names of their own: shard1=..., shard2=...)
 #   TRUSTA_STRATA_DATA_DIR    where Strata keeps what it derives from a model (the expert pack,
 #                             the draft layer): setup's --data-dir, also as one argument. Recorded
 #                             with --set-default-data-dir, which moves nothing that already exists
@@ -178,6 +182,10 @@ switch ($pkgBackend) {
 # vision on, setup would compile one of its own and could replace the engine.
 $extra = @($setupArgs -split '\s+' | Where-Object { $_ })
 if ($env:TRUSTA_STRATA_GGUF_DIR) { $extra += @("--gguf-dir", $env:TRUSTA_STRATA_GGUF_DIR) }
+if ($env:TRUSTA_STRATA_CUSTOM_LABEL) { $extra += @("--custom-label", $env:TRUSTA_STRATA_CUSTOM_LABEL) }
+if ($env:TRUSTA_STRATA_GGUF_FILES) {
+    foreach ($ggufFile in ($env:TRUSTA_STRATA_GGUF_FILES -split "`r?`n")) { if ($ggufFile) { $extra += @("--gguf-file", $ggufFile) } }
+}
 if ($env:TRUSTA_STRATA_DATA_DIR) { $extra += @("--data-dir", $env:TRUSTA_STRATA_DATA_DIR, "--set-default-data-dir") }
 Write-Host "$script:LogTag running Strata's setup: --yes --no-start --vision no $($backendArgs -join ' ') $($extra -join ' ')"
 Push-Location $strataDir

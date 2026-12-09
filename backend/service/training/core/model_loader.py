@@ -21,6 +21,7 @@ from ...utils.model_class_resolver import (
     resolve_model_class,
     resolve_text_hidden_size,
 )
+from . import qwen4_exp_ngram
 from .zero3_utils import restore_zero3_skipped_buffers
 
 if TYPE_CHECKING:
@@ -422,6 +423,22 @@ class ModelLoader:
         if key_mapping:
             self._extra_load_kwargs["key_mapping"] = key_mapping
 
+    def _checkpoint_model_type(self) -> str | None:
+        """The checkpoint's ``model_type``, or None when its config cannot be read."""
+        try:
+            from transformers import AutoConfig
+
+            cfg = AutoConfig.from_pretrained(
+                self.config.model_name,
+                token=self.hf_token,
+                trust_remote_code=True,
+                local_files_only=True,
+            )
+        except Exception as e:
+            logger.debug(f"[ModelLoader] could not read model_type: {e}")
+            return None
+        return getattr(cfg, "model_type", None)
+
     def _get_attn_implementation(self) -> str | None:
         """
         Return the attention implementation to use based on config and available packages.
@@ -509,6 +526,18 @@ class ModelLoader:
             load_kwargs["attn_implementation"] = attn_impl
         load_kwargs.update(self._extra_load_kwargs)
 
+        # Qwen4-Exp's 95 GiB n-gram table cannot pass through zero.Init; it is
+        # kept out of ZeRO-3 entirely (see qwen4_exp_ngram). Other models: no-op.
+        ngram_offload = qwen4_exp_ngram.needs_ngram_offload(self._checkpoint_model_type())
+        if ngram_offload:
+            if self.config.method != TrainingMethod.LORA:
+                raise ValueError(
+                    f"'{self.config.model_name}' (Qwen4-Exp) can only be trained with LoRA under "
+                    "DeepSpeed ZeRO-3: its n-gram embedding is kept frozen outside ZeRO-3, so a "
+                    "full fine-tune would neither train nor save it."
+                )
+            qwen4_exp_ngram.install()
+
         try:
             base_model = self.model_class.from_pretrained(
                 self.config.model_name,
@@ -526,12 +555,19 @@ class ModelLoader:
                 **load_kwargs,
             )
 
-        restore_zero3_skipped_buffers(base_model, self.config.model_name)
+        if ngram_offload:
+            # Also restores every checkpoint buffer, under the text class's renamed keys.
+            qwen4_exp_ngram.attach(base_model, self.config.model_name)
+        else:
+            restore_zero3_skipped_buffers(base_model, self.config.model_name)
 
         base_model.config.use_cache = False
 
         if self.config.method == TrainingMethod.LORA:
-            return self._apply_lora(base_model)
+            model = self._apply_lora(base_model)
+            if ngram_offload:
+                qwen4_exp_ngram.prepare_zero3_moe(model)
+            return model
         else:
             # Full fine-tune: on a multimodal checkpoint, confine training to the
             # language tower (freeze vision/audio/projector) -- same scope as LoRA.

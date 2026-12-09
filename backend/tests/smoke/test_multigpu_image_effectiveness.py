@@ -44,6 +44,7 @@ Opt-in, and slow (tens of minutes for the 35B):
 """
 
 import json
+import os
 import sys
 import uuid
 from multiprocessing import Queue
@@ -175,6 +176,8 @@ def trained(request, tmp_path_factory) -> dict:
             Queue(),
             None,  # no Redis: the stdout channel carries the verdict
             writer,
+            # As the worker does: the cards this process may use bound the launch.
+            inherited_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
         )
     finally:
         try:

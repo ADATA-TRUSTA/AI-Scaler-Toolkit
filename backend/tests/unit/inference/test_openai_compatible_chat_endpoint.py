@@ -145,6 +145,78 @@ def test_openai_chat_completions_uses_session_history(monkeypatch):
     assert prompt[-1] == {"role": "user", "content": "新問題"}
 
 
+def _capture_prompt(monkeypatch) -> dict:
+    captured: dict = {}
+    monkeypatch.setattr("service.app.model_manager.is_loaded", lambda: True)
+
+    def _fake_generate(**kwargs):
+        captured["prompt"] = kwargs.get("prompt")
+        return {"result": "ok"}
+
+    monkeypatch.setattr("service.app.model_manager.generate", _fake_generate)
+    return captured
+
+
+def test_openai_chat_completions_keeps_all_client_history(monkeypatch):
+    # A sliding window over the client's messages moved the prompt start every turn, so
+    # Strata's prefix cache missed from the 4th turn on; the client owns its context.
+    captured = _capture_prompt(monkeypatch)
+    history = []
+    for i in range(6):
+        history += [
+            {"role": "user", "content": f"問題{i}"},
+            {"role": "assistant", "content": f"回答{i}"},
+        ]
+    body = {
+        "model": "Qwen/Qwen3-4B",
+        "stream": False,
+        "messages": [{"role": "system", "content": "系統"}, *history, {"role": "user", "content": "最後"}],
+    }
+
+    resp = client.post("/v1/chat/completions", json=body)
+    assert resp.status_code == 200
+    assert captured["prompt"] == body["messages"]
+
+
+def test_openai_chat_completions_next_turn_extends_previous_prompt(monkeypatch):
+    captured = _capture_prompt(monkeypatch)
+    messages = [{"role": "system", "content": "系統"}]
+    prompts = []
+    for i in range(5):
+        messages.append({"role": "user", "content": f"問題{i}"})
+        resp = client.post(
+            "/v1/chat/completions",
+            json={"model": "Qwen/Qwen3-4B", "stream": False, "messages": messages},
+        )
+        assert resp.status_code == 200
+        prompts.append(captured["prompt"])
+        messages.append({"role": "assistant", "content": f"回答{i}"})
+    for prev, cur in zip(prompts, prompts[1:]):
+        assert cur[: len(prev)] == prev
+
+
+def test_openai_chat_completions_caps_stored_session_history(monkeypatch):
+    captured = _capture_prompt(monkeypatch)
+    stored = []
+    for i in range(5):
+        stored += [
+            {"role": "user", "content": f"舊問題{i}"},
+            {"role": "assistant", "content": f"舊回答{i}"},
+        ]
+    monkeypatch.setattr("service.app.session_manager.get_history", lambda _sid: stored)
+    body = {
+        "model": "Qwen/Qwen3-4B",
+        "stream": False,
+        "user": "session-1",
+        "messages": [{"role": "user", "content": "新問題"}],
+    }
+
+    resp = client.post("/v1/chat/completions", json=body)
+    assert resp.status_code == 200
+    history = [m for m in captured["prompt"] if m["role"] != "system"][:-1]
+    assert history == stored[-6:]
+
+
 def test_openai_chat_completions_stream_propagates_internal_error(monkeypatch):
     monkeypatch.setattr("service.app.model_manager.is_loaded", lambda: True)
 
@@ -784,6 +856,61 @@ def test_openai_chat_completions_tool_calls_stream_uses_stream_backend_for_llama
     assert any(line.strip() == "data: [DONE]" for line in sse_lines)
 
 
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("amx", [True, False, None])
+def test_tool_call_requests_forward_the_strata_amx_switch(monkeypatch, stream, amx):
+    # A request with tools takes the tool-call path; it used to build its own backend
+    # kwargs without strata_amx, so an agent's AMX switch never reached Strata.
+    monkeypatch.setattr("service.app.model_manager.is_loaded", lambda: True)
+    monkeypatch.setattr(
+        "service.app.model_manager.config",
+        SimpleNamespace(engine="strata", model_path=None, model_name="Qwen/Qwen3-4B"),
+        raising=False,
+    )
+    captured: dict = {}
+    reply = {
+        "result": "Sunny",
+        "finish_reason": "stop",
+        "prompt_tokens": 10,
+        "gen_tokens": 2,
+        "total_tokens": 12,
+    }
+
+    async def _fake_agenerate(**kwargs):
+        captured.update(kwargs)
+        return reply
+
+    async def _fake_agenerate_stream(**kwargs):
+        captured.update(kwargs)
+        yield {"chunk": "Sunny", "done": False}
+        yield {"chunk": "", "done": True, **reply}
+
+    monkeypatch.setattr("service.app.model_manager.agenerate", _fake_agenerate)
+    monkeypatch.setattr("service.app.model_manager.agenerate_stream", _fake_agenerate_stream)
+
+    body = {
+        "model": "Qwen/Qwen3-4B",
+        "stream": stream,
+        "tools": [{"type": "function", "function": {"name": "get_weather", "parameters": {"type": "object"}}}],
+        "messages": [{"role": "user", "content": "Weather in Taipei?"}],
+    }
+    if amx is not None:
+        body["strata_amx"] = amx
+
+    if stream:
+        with client.stream("POST", "/v1/chat/completions", json=body) as resp:
+            assert resp.status_code == 200
+            list(resp.iter_lines())
+    else:
+        assert client.post("/v1/chat/completions", json=body).status_code == 200
+
+    assert captured["tools"][0]["function"]["name"] == "get_weather"
+    if amx is None:
+        assert "strata_amx" not in captured   # None keeps the engine's start-up setting
+    else:
+        assert captured["strata_amx"] is amx
+
+
 def test_openai_chat_completions_tool_calls_stream_runtime_error_returns_sse_error(monkeypatch):
     monkeypatch.setattr("service.app.model_manager.is_loaded", lambda: True)
     # Was engine="transformers": that asserted tool streaming over the worker
@@ -1116,6 +1243,7 @@ def _post_capturing_enable_thinking(monkeypatch, extra_body):
     [
         ("none", False),
         ("minimal", False),
+        ("off", False),  # Qwen4's spelling; it used to turn thinking on at high
         (" NONE ", False),
         ("low", True),
         ("high", True),
@@ -1142,6 +1270,7 @@ def test_reasoning_effort_maps_onto_enable_thinking(monkeypatch, effort, expecte
     [
         ("none", None),
         ("minimal", None),
+        ("off", None),
         ("", None),
         (None, None),
         ("low", "low"),

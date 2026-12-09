@@ -131,4 +131,21 @@ Cell format: `iGPU / CPU layer split — TPS / TTFT`.
 
 </details>
 
+### Qwen4-35B-A3B on A · RTX 5060 Ti (llama.cpp b12977)
+
+Measured 2026-12-07 through the backend's `llama_server` engine with `ggml-org/Qwen4-35B-A3B-GGUF`
+Q4_K_M (31.4 GB), `-ngl -1 -fa on`, one slot, thinking off, temperature 0. These conditions differ from the
+tables above (longer context, 400–512 output tokens), so the numbers are not directly comparable with them.
+VRAM is `nvidia-smi` memory used on the whole 16311 MiB card, with the Q8_0 mmproj loaded unless noted.
+
+| Config | VRAM | Decode TPS | Prefill TPS |
+|--------|------|------------|-------------|
+| `-c 32768 -ncmoe 18` + mmproj | 15242 MiB | 47.5–47.9 | 1423 (14k-token prompt) |
+| `-c 131072 -ncmoe 23` + mmproj | 15462 MiB (peak 15594) | 43.6 (short prompt), 40–43 after a 64k-token prompt | 1211 (64k-token prompt) |
+| `-c 32768 -ncmoe 20`, no mmproj | 13405 MiB | 45.0–45.9 | – |
+| `-c 32768 -ncmoe 20`, no mmproj, MTP draft (`--spec-type draft-mtp`, `mtp-Qwen4-35B-A3B-Q4_0.gguf`) | 14432 MiB | 55.3 counting / 50.0 code / 35.2 prose | – |
+
+MTP draft acceptance was 62 % (counting), 51 % (code) and 24 % (prose), so it helps structured output and slows
+free prose; it is not enabled by default.
+
 ---

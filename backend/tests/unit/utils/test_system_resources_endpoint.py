@@ -61,9 +61,13 @@ def test_the_protected_path_guard_does_not_stall_the_service(monkeypatch):
 def test_a_path_the_guard_allows_is_not_refused(monkeypatch):
     """The wrapped call must pass the verdict through, not just the timing."""
     monkeypatch.setattr(app_module, "is_protected_system_path", lambda path: False)
-    monkeypatch.setattr(app_module.system_monitor, "get_cpu_resource", lambda mode: {})
     monkeypatch.setattr(
-        app_module.system_monitor, "get_gpu_resource", lambda mode: {"available": False, "gpus": []}
+        app_module.system_monitor, "get_cpu_resource", lambda mode, force_by_process=False: {}
+    )
+    monkeypatch.setattr(
+        app_module.system_monitor,
+        "get_gpu_resource",
+        lambda mode, force_by_process=False: {"available": False, "gpus": []},
     )
     monkeypatch.setattr(
         app_module.system_monitor,

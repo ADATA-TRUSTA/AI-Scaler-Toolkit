@@ -23,6 +23,10 @@ class BaseEngine(ABC):
         self.stop_event = stop_event
         self.stop_generation_flag = stop_generation_flag
         self.config: InferenceConfig | None = None
+        # The worker's part of a gpu_indexes plan (gpu_selection.GpuPlan.for_worker), set by
+        # the worker before load_model; None when the load named no GPUs. Engines that need
+        # more than the environment the worker already applied (Strata) read it.
+        self.gpu_selection: dict[str, Any] | None = None
 
     @abstractmethod
     def load_model(self, config: InferenceConfig) -> None:

@@ -21,10 +21,23 @@ from .inference.strata_models import strata_model_choice
 logger = logging.getLogger(__name__)
 
 
+def config_dir() -> Path:
+    """
+    Where models_registry.json and last_finetuned_model.json live.
+
+    service/configs next to this file, unless TRUSTA_CONFIG_DIR says otherwise. The
+    override is for the test suite: the registry and the last-finetuned marker are
+    written by every fine-tune that finishes, and a test that finishes one wrote into the
+    developer's real files (18 stale /tmp/pytest-of-* entries on one host, F-0059).
+    """
+    override = os.environ.get("TRUSTA_CONFIG_DIR")
+    return Path(override) if override else Path(__file__).resolve().parent / "configs"
+
+
 # Anchored to the repo root, like every other path in service/settings.py. A CWD-relative
 # path would silently select a different registry file per launch directory, and the mkdir
 # below would create a stray service/configs/ wherever this module happens to be imported.
-REGISTRY_PATH = Path(__file__).resolve().parent / "configs" / "models_registry.json"
+REGISTRY_PATH = config_dir() / "models_registry.json"
 REGISTRY_PATH.parent.mkdir(parents=True, exist_ok=True)
 
 
@@ -315,6 +328,21 @@ class ModelRegistry:
             "delete_error": item.get("delete_error"),
             **extra,
         }
+
+    def entries_with_type(self) -> list[dict]:
+        """
+        Every raw entry, copied, with its "type" set as begin_deletion sets it.
+
+        That is the shape resolve_model_files_path takes, so a caller can find each
+        model's files the same way deletion does.
+        """
+        with self.mutex:
+            data = self._read()
+        return [
+            {**item, "type": model_type}
+            for section, model_type in self._SECTIONS
+            for item in data.get(section, [])
+        ]
 
     def list_models(self) -> dict:
         """Return combined registry data suitable for UI consumption."""

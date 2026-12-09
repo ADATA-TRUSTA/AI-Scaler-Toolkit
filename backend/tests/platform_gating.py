@@ -33,6 +33,7 @@ FINETUNE_PATHS = (
     TESTS_DIR / "smoke" / "test_multigpu_training_matrix.py",
     TESTS_DIR / "smoke" / "test_image_training_effectiveness.py",
     TESTS_DIR / "smoke" / "test_multigpu_image_effectiveness.py",
+    TESTS_DIR / "smoke" / "test_multigpu_container_resource.py",
 )
 
 # The vLLM engine modules mark themselves, so the gate is visible in the file --

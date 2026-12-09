@@ -215,6 +215,32 @@ def _parent_is_alive(parent_pid: int, parent_identity: float | None) -> bool:
         return True
 
 
+def _apply_gpu_selection(config: InferenceConfig, selection: dict[str, Any]) -> InferenceConfig:
+    """
+    Make the GPUs a load selected the only ones this worker and its engine servers can see.
+
+    Done before the engine is chosen, so before torch is imported or a server is started: CUDA
+    and Level Zero read these variables once, when they first initialise. The API process
+    restarts the worker when a later load needs different ones (ModelInferenceProcess). Then
+    max_memory and device_map, which the request numbers like gpu_indexes, are moved to the
+    numbers the worker sees (0..n-1).
+    """
+    env = {str(k): str(v) for k, v in (selection.get("env") or {}).items()}
+    if env:
+        if "torch" in sys.modules:
+            # Imported is not initialised, so this is usually harmless; worth a line if not.
+            logger.warning("[Worker] torch was imported before the GPU selection was applied")
+        os.environ.update(env)
+        logger.info(f"[Worker] GPU selection: {env}")
+    index_map = {int(k): int(v) for k, v in (selection.get("index_map") or {}).items()}
+    if not index_map:
+        return config
+    from .gpu_selection import remap_device_fields
+
+    max_memory, device_map = remap_device_fields(config.max_memory, config.device_map, index_map)
+    return config.model_copy(update={"max_memory": max_memory, "device_map": device_map})
+
+
 def _model_worker_process(
     request_queue: Queue,
     status_queue: Queue,
@@ -288,6 +314,9 @@ def _model_worker_process(
                         status_queue.put({"status": "loading", "stage": "config"})
                         config_dict = request.get("config", {})
                         config = InferenceConfig(**config_dict)
+                        gpu_selection = request.get("gpu_selection")
+                        if gpu_selection:
+                            config = _apply_gpu_selection(config, gpu_selection)
 
                         # Clean up previous engine if exists
                         if engine:
@@ -333,6 +362,7 @@ def _model_worker_process(
                                 stop_generation_flag,
                             )
 
+                        engine.gpu_selection = gpu_selection or None
                         engine.load_model(config)
 
                     except Exception as e:
@@ -483,6 +513,8 @@ class ModelInferenceProcess:
     - data_queue: inference results, stream chunks, error messages
     """
 
+    _worker_env: dict[str, str] | None = None
+
     def __init__(self) -> None:
         self.process: Process | None = None
         self.request_queue: Queue | None = None
@@ -492,6 +524,8 @@ class ModelInferenceProcess:
         self.stop_generation_flag: EventClass | None = None  # Used to stop the current generation
         self.current_status = "idle"
         self.current_config: InferenceConfig | None = None
+        # The GPU environment the running worker loaded with; None until it has loaded once.
+        self._worker_env: dict[str, str] | None = None
         self.device: str | None = None
         self.loading_error: str | None = None
         self.error_type: str | None = None
@@ -520,6 +554,10 @@ class ModelInferenceProcess:
         # llama-server and vLLM engines report it, from their own running server.
         self.served_context_length: int | None = None
         self.prefill_strategy: str | None = None
+        # Strata: the file its conversation is saved to (the API process saves to it before a
+        # sleep), and what the last unload's save did (None: the engine saved nothing).
+        self.strata_slot_file: str | None = None
+        self.last_slot_save: dict[str, Any] | None = None
         # Wall-clock time the model finished loading. Kept so callers have a
         # stable timestamp for the model instead of "now" on every request.
         self.loaded_at: float | None = None
@@ -737,6 +775,7 @@ class ModelInferenceProcess:
             return
 
         self._unload_sent = False
+        self._worker_env = None
 
         # Create the IPC objects (split queues)
         self.request_queue = Queue()
@@ -841,8 +880,25 @@ class ModelInferenceProcess:
         self._dispose_ipc_queue("status_queue")
         self._dispose_ipc_queue("data_queue")
 
-    def load_model(self, config: InferenceConfig) -> None:
-        """Load the model (asynchronous)."""
+    def load_model(
+        self, config: InferenceConfig, gpu_selection: dict[str, Any] | None = None
+    ) -> None:
+        """
+        Load the model (asynchronous).
+
+        ``gpu_selection`` is the worker's part of a gpu_indexes plan. Its environment can only
+        take effect in a worker that has not initialised a GPU runtime yet, so a worker that
+        already loaded with a different one is replaced first.
+        """
+        worker_env = dict((gpu_selection or {}).get("env") or {})
+        if (
+            self.process
+            and self.process.is_alive()
+            and self._worker_env is not None
+            and self._worker_env != worker_env
+        ):
+            logger.info("Restarting the worker process: the load selects different GPUs")
+            self.stop_process()
         if not self.process or not self.process.is_alive():
             self.start_process()
         # Servers recorded for the previous model are about to be replaced; forgetting
@@ -853,7 +909,10 @@ class ModelInferenceProcess:
         if self.request_queue is None:
             raise self._build_queue_unavailable_error("Load")
         # Send the load command
-        self.request_queue.put({"command": "load", "config": config.model_dump()})
+        self.request_queue.put(
+            {"command": "load", "config": config.model_dump(), "gpu_selection": gpu_selection}
+        )
+        self._worker_env = worker_env
 
         self.current_status = "loading"
         self.current_config = config
@@ -1260,6 +1319,7 @@ class ModelInferenceProcess:
                     self.llama_model_meta = response.get("llama_model_meta")
                     self.served_context_length = response.get("served_context_length")
                     self.prefill_strategy = response.get("prefill_strategy")
+                    self.strata_slot_file = response.get("strata_slot_file")
                     self.loaded_at = time.time()
                 elif status == "error":
                     # Capture the detailed error message
@@ -1270,6 +1330,8 @@ class ModelInferenceProcess:
                     self.current_status = "error"
                 elif status == "unloaded":
                     self._unloaded_reports += 1
+                    self.last_slot_save = response.get("slot_save_summary")
+                    self.strata_slot_file = None
                     self.current_config = None
                     self.device = None
                     self.loading_error = None

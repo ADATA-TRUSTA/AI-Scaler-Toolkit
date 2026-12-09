@@ -308,3 +308,16 @@ def test_the_unload_route_ends_running_generations_before_it_unloads(monkeypatch
 
     assert response.status_code == 200
     assert order == ["abort", "unload"]
+
+
+# ------------------------------ what the engine saved ------------------------------
+def test_the_ready_and_unloaded_reports_carry_the_strata_slot(mip):
+    """The slot file a sleep saves to, and what the unload's save did (F-0066, F-0067)."""
+    mip.status_queue.put({"status": "ready", "strata_slot_file": "m.slot-0.bin"})
+    mip.update_status()
+    assert mip.strata_slot_file == "m.slot-0.bin"
+    refused = {"saved": False, "reason": "not enough RAM to save the session"}
+    mip.status_queue.put({"status": "unloaded", "slot_save_summary": refused})
+    mip.update_status()
+    assert mip.last_slot_save == refused
+    assert mip.strata_slot_file is None  # the next model has a file of its own

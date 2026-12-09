@@ -416,6 +416,52 @@
                     <p>Server settings live in <code>.env</code>: <code>STRATA_HOME</code>, <code>STRATA_PYTHON</code>, <code>STRATA_ENGINE_BINARY</code> (required: the deep-sleep build), <code>STRATA_PORT</code> (default 5002), <code>STRATA_HEALTH_TIMEOUT</code>, <code>STRATA_RUNTIME_DIR</code>.</p>
                 </div>
             </div>
+
+            <h3 id="gpu-selection">Choosing GPUs: <code>gpu_indexes</code> (all engines)</h3>
+            <p><code>gpu_indexes</code> in <code>POST /inference/load_model</code> lists the GPUs a load may use, by the <code>index</code> that <code>GET /system/resources</code> gives each entry of <code>gpu.gpus[]</code>. Leave it out and every engine chooses as it did before. Order does not matter; the GPUs are used in index order.</p>
+            <ul>
+                <li><strong>Numbering.</strong> <code>/system/resources</code> lists NVIDIA cards first, in nvidia-smi order (NVML, which is PCI bus order), then Intel cards in torch.xpu order, then adapters only the OS reports (DXGI on Windows, DRM sysfs on Linux, for example an Intel card on a CUDA install). Each entry carries <code>vendor</code>, <code>backend</code> (<code>cuda</code>, <code>xpu</code> or <code>null</code>) and <code>backend_index</code> (its number in that runtime). The numbering does not change when the service runs under <code>CUDA_VISIBLE_DEVICES</code>; a GPU that variable hides is refused.</li>
+                <li><strong>Which cards this environment can use.</strong> The backend runs in one environment, the CUDA or the XPU build of PyTorch (<code>TRUSTA_ACCEL</code>) with the llama-server and Strata builds installed alongside it. The environment is part of the deployment: only whoever runs the backend changes it, on the host (installer or launcher settings, <code>.env</code>, <code>deploy.sh</code>), and no API endpoint switches it. So <code>/system/resources</code> (spec mode) lists every card the OS reports and says what each one is to the engines of the running environment:
+                    <ul>
+                        <li><code>engines</code>: the engines that can load on this card here. <code>engine_issues</code>: for each engine that cannot, why, for example that the card needs the XPU environment. These are the same checks a load runs, so a card offered for an engine loads and one refused is refused with the same message.</li>
+                        <li><code>native_accel</code>: the environment the card's vendor needs (<code>cuda</code> for NVIDIA, <code>xpu</code> for Intel). Compare it with <code>gpu.environment.accel</code> to tell "needs the other environment (ask the administrator)" apart from "not usable". A GPU picker shows the reason and offers no way to switch.</li>
+                        <li><code>llama_device</code> and <code>llama_backend</code>: the llama-server <code>--device</code> id of the card. It is reported for a card of the other environment too, so a picker can name it, but llama-server does not take that card either.</li>
+                        <li><code>gpu.environment</code>: <code>accel</code>, the engines this host can start, the installed llama-server build's backends (<code>llama_backends</code>, or <code>llama_error</code> when its list could not be read) and the Strata build.</li>
+                        <li><code>gpu.default_gpu_indexes</code>: per engine, the cards to pre-select: those native to this environment (CUDA first when <code>TRUSTA_ACCEL</code> is not set), discrete over integrated, one for Strata. An engine with no card of this environment gets an empty list, for example llama-server on an XPU install whose llama-server is a CUDA build. Setup's <code>auto</code> installs the Vulkan build for XPU and the CUDA build for CUDA, so this happens only with a build chosen by hand.</li>
+                        <li><code>gpu.selection_rules</code>: per engine, how cards combine in one load: <code>same_backend</code> (transformers, vLLM, llama-server) or <code>single</code> (Strata).</li>
+                    </ul>
+                    These fields are <code>null</code> in usage mode.</li>
+                <li><strong>Empty list.</strong> <code>[]</code> is refused with HTTP 400. To run on the CPU only, say so to the engine: <code>device_map: "cpu"</code> (transformers) or <code>n_gpu_layers: 0</code> (llama-server).</li>
+                <li><strong>Refused at the request.</strong> A selection the engine cannot run is answered with a 4xx that says why, before anything loads.</li>
+                <li><strong>Status.</strong> <code>GET /inference/status</code> returns <code>gpu_indexes</code> (what the request selected) and <code>gpu_devices</code>: one entry per GPU the load runs on, with <code>index</code>, <code>vendor</code>, <code>name</code> and <code>engine_device</code> (the engine's name for it). A llama-server load pinned with <code>llama_server_device</code> reports its cards there too.</li>
+            </ul>
+            <table>
+                <thead>
+                    <tr><th>Engine</th><th>What the selection becomes</th><th>Limits</th></tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><span class="engine-tag tag-transformers">Transformers</span></td>
+                        <td>The worker process sees only those GPUs: <code>CUDA_VISIBLE_DEVICES</code> (with <code>CUDA_DEVICE_ORDER=PCI_BUS_ID</code>) for NVIDIA, <code>ONEAPI_DEVICE_SELECTOR=level_zero:N</code> for Intel. GPU numbers in <code>max_memory</code> and <code>device_map</code> are <code>/system/resources</code> indexes as well, for example <code>{"gpu_indexes": [2], "max_memory": {"2": "10GiB", "cpu": "30GiB"}}</code></td>
+                        <td>One vendor, the one this install's PyTorch was built for. A number in <code>max_memory</code> / <code>device_map</code> outside the selection is refused</td>
+                    </tr>
+                    <tr>
+                        <td><span class="engine-tag tag-vllm">vLLM</span></td>
+                        <td>The same environment for the vLLM server. Without <code>vllm_tensor_parallel_size</code>, it becomes the number of GPUs selected</td>
+                        <td>One vendor (the vLLM build's). A <code>vllm_tensor_parallel_size</code> (times <code>--pipeline-parallel-size</code>) that does not equal the count is refused</td>
+                    </tr>
+                    <tr>
+                        <td><span class="engine-tag tag-llama">llama-server</span></td>
+                        <td>The matching <code>--device</code> ids of this llama-server build (<code>GET /system/llama-devices</code>), matched by vendor and name, for example <code>Vulkan1,Vulkan0</code>. A Vulkan build numbers every adapter, NVIDIA's included, so its numbers are not <code>/system/resources</code> indexes. Several GPUs split the layers in proportion to free memory unless <code>--tensor-split</code> is in <code>llama_server_extra_args</code></td>
+                        <td>Only this environment's cards, like every engine: a Vulkan build that also lists the other vendor's card does not make it selectable. A <code>llama_server_device</code> that names other cards, or a <code>--device</code> in <code>llama_server_extra_args</code>, is refused alongside it. HTTP 503 when the build's device list cannot be read</td>
+                    </tr>
+                    <tr>
+                        <td><span class="engine-tag tag-strata">Strata</span></td>
+                        <td>NVIDIA: the run config's <code>gpu</code> for this load. Intel (SYCL build): <code>ONEAPI_DEVICE_SELECTOR</code> in the run config's environment. The run config file is not changed</td>
+                        <td>One GPU, of this environment and of the engine build's vendor. A multi-GPU layout is made by Strata's own setup (<code>--gpus</code>); leave <code>gpu_indexes</code> out to use it</td>
+                    </tr>
+                </tbody>
+            </table>
         </section>
 
         <!-- ================================================================ -->
@@ -434,7 +480,7 @@
                     <code>POST /inference/load_model</code>
                     <p><strong>Behavior:</strong> Asynchronous background loading.</p>
                     <p>The API returns a <code>loading</code> status immediately; poll via <code>/inference/status</code>. If a model with the same configuration is already loaded, it returns <code>already_loaded</code>; if a different model is already loaded, it returns HTTP 409. The same model with any setting changed also returns 409, and the message names the settings that differ: unload first, then load with the new settings.</p>
-                    <p><strong>Key parameters:</strong> <code>model_name</code>, <code>engine</code>, <code>quantization</code>, <code>device_map</code>, <code>max_memory</code>.</p>
+                    <p><strong>Key parameters:</strong> <code>model_name</code>, <code>engine</code>, <code>quantization</code>, <code>device_map</code>, <code>max_memory</code>, <code>gpu_indexes</code> (see <a href="#gpu-selection">Choosing GPUs</a>).</p>
                 </div>
 
                 <div class="card">
@@ -442,13 +488,14 @@
                     <code>POST /inference/unload_model</code>
                     <p><strong>Behavior:</strong> Synchronous.</p>
                     <p>Terminates the Worker Process and releases all GPU/CPU memory.</p>
+                    <p>Returns <code>{"status", "message", "slot_save_summary"}</code>. For Strata, <code>slot_save_summary</code> says whether the conversation was saved for the next load: <code>{"saved": true, "tokens"}</code>, or <code>{"saved": false, "reason"}</code> when Strata refused the save (for example not enough free RAM). The unload goes ahead either way. When the model was asleep, it reports the save made just before the sleep (<code>"before_sleep": true</code>). <code>null</code> for the other engines.</p>
                 </div>
 
                 <div class="card">
                     <h3>3. Check Status</h3>
                     <code>GET /inference/status</code>
                     <p><strong>Behavior:</strong> Synchronous.</p>
-                    <p>Returns whether loading is complete, the current engine, any OOM error message, and device map allocation statistics.</p>
+                    <p>Returns whether loading is complete, the current engine, any OOM error message, and device map allocation statistics. <code>gpu_indexes</code> and <code>gpu_devices</code> say which GPUs the load runs on.</p>
                 </div>
 
                 <div class="card">
@@ -457,6 +504,7 @@
                     <p><strong>Behavior:</strong> Supports both streaming (SSE) and non-streaming, fully compatible with the OpenAI API format.</p>
                     <p>Supports session memory, tool calls, and multimodal input.</p>
                     <p><strong>Key parameters:</strong> <code>messages</code>, <code>stream</code>, <code>session_id</code>, <code>enable_thinking</code>, <code>tools</code>.</p>
+                    <p><strong>Errors:</strong> No model loaded: HTTP 400 "Model not loaded", or 503 when the request carries <code>tools</code> (an agent should retry: the model may be unloaded only while the GPU is lent out). When the engine's server refuses the request itself (for example llama.cpp's prompt over <code>n_ctx</code>), its status (400, 413 or 422) is passed on with the engine's message in <code>detail</code>. In a stream, the same error arrives as an SSE <code>error</code> event of type <code>invalid_request_error</code>. 507 is an out-of-memory error, and 500 is any other failure.</p>
                 </div>
 
                 <div class="card deprecated-card">
@@ -500,7 +548,7 @@
                 <div class="card">
                     <h3>11. Sleep Model</h3>
                     <code>POST /inference/sleep</code>
-                    <p>Frees the GPU without unloading, e.g. to hand it to ComfyUI. Body <code>{"mode": "wait"}</code> (default: running generations finish first) or <code>{"mode": "abort"}</code>. vLLM (<code>vllm_enable_sleep_mode</code>): weights move to pinned CPU memory and the KV cache is dropped. Strata (always able to sleep): the engine's VRAM is copied to host RAM and the conversation is kept. Returns <code>{"sleeping", "changed", "seconds"}</code>; idempotent. HTTP 409 when the loaded engine or load cannot sleep.</p>
+                    <p>Frees the GPU without unloading, e.g. to hand it to ComfyUI. Body <code>{"mode": "wait"}</code> (default: running generations finish first) or <code>{"mode": "abort"}</code>. vLLM (<code>vllm_enable_sleep_mode</code>): weights move to pinned CPU memory and the KV cache is dropped. Strata (always able to sleep): the engine's VRAM is copied to host RAM and the conversation is kept, and is first saved for the next load, so an unload while asleep does not lose it. Returns <code>{"sleeping", "changed", "seconds"}</code>; idempotent. HTTP 409 when the loaded engine or load cannot sleep.</p>
                 </div>
 
                 <div class="card">
@@ -685,7 +733,7 @@ payload = {
                 <li>The client sends <code>POST /v1/chat/completions</code> (with <code>messages</code>, <code>stream=True</code>, <code>session_id</code>).</li>
                 <li><code>app.py</code> performs prompt assembly:
                     <ul>
-                        <li>If a <code>session_id</code> is present, it retrieves the history via <code>session_manager</code> (up to 6 messages, roughly 3 turns of conversation).</li>
+                        <li>Messages the client sends itself are used in full, as in the OpenAI API: the client manages its own context length. Only when the request carries no history and has a <code>session_id</code> does it retrieve the stored history via <code>session_manager</code> (up to 6 messages, roughly 3 turns of conversation).</li>
                         <li>It parses <code>enable_thinking</code> and applies model-aware generation parameters (for example, Qwen3.5 automatically adjusts temperature/top_p/top_k/repetition_penalty).</li>
                     </ul>
                 </li>
@@ -783,8 +831,14 @@ payload = {
   "max_tokens": 2048,
   "session_id": "user-123",           // 啟用多輪對話記憶
   "reset_history": false,             // 是否清除歷史後重新開始
-  "enable_thinking": false            // 思考模式（DeepSeek/QwQ）
+  "enable_thinking": false,           // 思考模式（DeepSeek/QwQ）
+  "strata_checkpoint": false,         // Strata only: a one-shot call keeps no checkpoint
+  "strata_prefix": {"messages": 2}    // Strata only: pin the cache after the first 2 messages
 }</code></pre>
+            <p><code>strata_checkpoint</code> and <code>strata_prefix</code> are read only by Strata. AST sends them to Strata, and to llama-server (which can front an external Strata through <code>llama_server_url</code>); vLLM never receives them.
+            Send <code>"strata_checkpoint": false</code> on side calls that no later request extends (a classifier, a judge), so they do not replace the checkpoint the conversation's next turn reuses.
+            <code>strata_prefix</code> takes <code>{"messages": K}</code>, <code>{"message": I, "chars": N}</code> or <code>{"tokens": N}</code> and marks a shared prefix that Strata keeps pinned.
+            Because it counts messages, it is dropped (and logged) when AST changes the messages it covers, for example by adding the default system prompt to a request that has none.</p>
 
             <h3>MemoryEstimateRequest — Memory Estimation</h3>
             <pre><code>{

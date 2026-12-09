@@ -33,6 +33,7 @@ Exit codes: 0 patched (or already patched), 1 the expected line was not found.
 """
 
 import argparse
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -55,10 +56,17 @@ def source_path() -> Path:
 
 def build_dirs() -> list[Path]:
     """JIT build directories that may hold an object built from the old source."""
-    root = Path.home() / ".cache" / "torch_extensions"
-    if not root.is_dir():
-        return []
-    return [p for p in root.glob("*/async_io") if p.is_dir()]
+    roots = [Path.home() / ".cache" / "torch_extensions"]
+    # Wherever the JIT builds were redirected to: the tests keep their own cache
+    # (tests/conftest.py), and an explicit TORCH_EXTENSIONS_DIR can point anywhere.
+    roots.append(Path(__file__).resolve().parent.parent / ".cache" / "torch_extensions-tests")
+    if os.environ.get("TORCH_EXTENSIONS_DIR"):
+        roots.append(Path(os.environ["TORCH_EXTENSIONS_DIR"]))
+    found: list[Path] = []
+    for root in dict.fromkeys(roots):
+        if root.is_dir():
+            found.extend(p for p in root.glob("*/async_io") if p.is_dir())
+    return found
 
 
 def main() -> int:

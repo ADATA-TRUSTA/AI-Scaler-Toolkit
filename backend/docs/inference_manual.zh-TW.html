@@ -412,6 +412,52 @@
                     <p>Server 設定放在 <code>.env</code>：<code>STRATA_HOME</code>、<code>STRATA_PYTHON</code>、<code>STRATA_ENGINE_BINARY</code>（必填：深度睡眠版）、<code>STRATA_PORT</code>（預設 5002）、<code>STRATA_HEALTH_TIMEOUT</code>、<code>STRATA_RUNTIME_DIR</code>。</p>
                 </div>
             </div>
+
+            <h3 id="gpu-selection">指定顯卡：<code>gpu_indexes</code>（所有引擎共用）</h3>
+            <p><code>POST /inference/load_model</code> 的 <code>gpu_indexes</code> 列出這次載入可以用的顯卡，編號是 <code>GET /system/resources</code> 裡 <code>gpu.gpus[]</code> 每一項的 <code>index</code>。不給時各引擎照舊自己選。順序不影響結果，一律依編號由小到大使用。</p>
+            <ul>
+                <li><strong>編號。</strong><code>/system/resources</code> 先列 NVIDIA 卡，順序同 nvidia-smi（NVML，也就是 PCI bus 順序），再列 torch.xpu 看得到的 Intel 卡，最後是只有作業系統回報的顯卡（Windows 的 DXGI、Linux 的 DRM sysfs，例如 CUDA 安裝上的 Intel 卡）。每一項都帶 <code>vendor</code>、<code>backend</code>（<code>cuda</code>、<code>xpu</code> 或 <code>null</code>）與 <code>backend_index</code>（它在該 runtime 裡的編號）。服務在 <code>CUDA_VISIBLE_DEVICES</code> 底下執行時編號不變；被這個變數排除的卡會被拒絕。</li>
+                <li><strong>這個環境能用哪些卡。</strong>後端只在一個環境裡執行：CUDA 或 XPU 版的 PyTorch（<code>TRUSTA_ACCEL</code>），以及一起安裝的 llama-server 與 Strata build。環境屬於部署設定，只有負責執行後端的人能在主機上更改（安裝程式或 launcher 設定、<code>.env</code>、<code>deploy.sh</code>），沒有任何 API 可以切換。因此 <code>/system/resources</code>（spec 模式）會列出作業系統回報的所有顯卡，並說明每張卡對目前環境各引擎的意義：
+                    <ul>
+                        <li><code>engines</code>：在這個環境下可以載入到這張卡的引擎。<code>engine_issues</code>：不能用的引擎各自的原因，例如這張卡需要 XPU 環境。這和載入時的檢查是同一套，所以列為可用的卡載入得起來，被拒絕的卡載入時也會以相同訊息拒絕。</li>
+                        <li><code>native_accel</code>：這張卡的廠牌需要的環境（NVIDIA 為 <code>cuda</code>、Intel 為 <code>xpu</code>）。與 <code>gpu.environment.accel</code> 比對，就能分辨「需要另一個環境（請洽管理者）」和「無法使用」。選卡畫面只顯示原因，不提供切換。</li>
+                        <li><code>llama_device</code> 與 <code>llama_backend</code>：這張卡在 llama-server 裡的 <code>--device</code> 編號。另一個環境的卡也會回報，方便畫面顯示名稱，但 llama-server 同樣不會使用那張卡。</li>
+                        <li><code>gpu.environment</code>：<code>accel</code>、這台主機能啟動的引擎、已安裝 llama-server build 的 backend（<code>llama_backends</code>，讀不到裝置清單時改看 <code>llama_error</code>）與 Strata 的 build。</li>
+                        <li><code>gpu.default_gpu_indexes</code>：各引擎預設勾選的卡，也就是這個環境原生的卡（沒設 <code>TRUSTA_ACCEL</code> 時 CUDA 優先），獨立顯卡優先於內顯，Strata 只給一張。引擎在這個環境沒有可用的卡時為空清單，例如 XPU 安裝但 llama-server 是 CUDA build。setup 的 <code>auto</code> 在 XPU 安裝 Vulkan build、在 CUDA 安裝 CUDA build，所以只有手動指定 build 時才會發生。</li>
+                        <li><code>gpu.selection_rules</code>：各引擎一次載入能怎麼組合顯卡：<code>same_backend</code>（transformers、vLLM、llama-server）或 <code>single</code>（Strata）。</li>
+                    </ul>
+                    usage 模式下這些欄位為 <code>null</code>。</li>
+                <li><strong>空清單。</strong><code>[]</code> 回 HTTP 400。只要用 CPU 時請直接告訴引擎：<code>device_map: "cpu"</code>（transformers）或 <code>n_gpu_layers: 0</code>（llama-server）。</li>
+                <li><strong>在請求時就拒絕。</strong>引擎做不到的選法會在開始載入前回 4xx，並說明原因。</li>
+                <li><strong>狀態。</strong><code>GET /inference/status</code> 回傳 <code>gpu_indexes</code>（請求選的卡）與 <code>gpu_devices</code>：載入實際使用的每張卡一項，含 <code>index</code>、<code>vendor</code>、<code>name</code> 與 <code>engine_device</code>（引擎自己對這張卡的稱呼）。用 <code>llama_server_device</code> 指定裝置的 llama-server 載入也會在這裡列出對應的卡。</li>
+            </ul>
+            <table>
+                <thead>
+                    <tr><th>引擎</th><th>選擇會變成什麼</th><th>限制</th></tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><span class="engine-tag tag-transformers">Transformers</span></td>
+                        <td>worker 程序只看得到這些卡：NVIDIA 用 <code>CUDA_VISIBLE_DEVICES</code>（加上 <code>CUDA_DEVICE_ORDER=PCI_BUS_ID</code>），Intel 用 <code>ONEAPI_DEVICE_SELECTOR=level_zero:N</code>。<code>max_memory</code> 與 <code>device_map</code> 裡的 GPU 編號也是 <code>/system/resources</code> 的編號，例如 <code>{"gpu_indexes": [2], "max_memory": {"2": "10GiB", "cpu": "30GiB"}}</code></td>
+                        <td>只能選同一家廠牌，而且要是這個安裝的 PyTorch 支援的那一家。<code>max_memory</code>／<code>device_map</code> 裡不在選擇內的編號會被拒絕</td>
+                    </tr>
+                    <tr>
+                        <td><span class="engine-tag tag-vllm">vLLM</span></td>
+                        <td>vLLM server 拿到同樣的環境變數。沒給 <code>vllm_tensor_parallel_size</code> 時自動設為選擇的張數</td>
+                        <td>只能同一家廠牌（vLLM build 的那一家）。<code>vllm_tensor_parallel_size</code>（乘上 <code>--pipeline-parallel-size</code>）與張數不同時拒絕</td>
+                    </tr>
+                    <tr>
+                        <td><span class="engine-tag tag-llama">llama-server</span></td>
+                        <td>依廠牌與名稱對應到這個 llama-server build 的 <code>--device</code> id（<code>GET /system/llama-devices</code>），例如 <code>Vulkan1,Vulkan0</code>。Vulkan build 會把每張卡都編號，包括 NVIDIA，所以它的號碼不是 <code>/system/resources</code> 的編號。多張卡時依可用記憶體比例切分層，除非 <code>llama_server_extra_args</code> 裡有 <code>--tensor-split</code></td>
+                        <td>和所有引擎一樣只能用這個環境的卡：Vulkan build 即使也列出另一家的卡，那張卡也不能選。同時給的 <code>llama_server_device</code> 指向不同的卡、或 <code>llama_server_extra_args</code> 裡有 <code>--device</code>，都會被拒絕。讀不到 build 的裝置清單時回 HTTP 503</td>
+                    </tr>
+                    <tr>
+                        <td><span class="engine-tag tag-strata">Strata</span></td>
+                        <td>NVIDIA：這次載入的 run config 的 <code>gpu</code>。Intel（SYCL build）：run config 環境裡的 <code>ONEAPI_DEVICE_SELECTOR</code>。不會修改 run config 檔本身</td>
+                        <td>只能一張，而且要是這個環境、也是引擎 build 那一家的卡。多卡配置由 Strata 自己的 setup（<code>--gpus</code>）產生；要用時不要給 <code>gpu_indexes</code></td>
+                    </tr>
+                </tbody>
+            </table>
         </section>
 
         <!-- ================================================================ -->
@@ -430,7 +476,7 @@
                     <code>POST /inference/load_model</code>
                     <p><strong>行為:</strong> 非同步背景加載。</p>
                     <p>API 立即返回 <code>loading</code> 狀態，需透過 <code>/inference/status</code> 輪詢。若同配置已加載，返回 <code>already_loaded</code>；若不同模型已加載，返回 HTTP 409。同一個模型但任何設定不同，也返回 409，訊息會列出不同的設定：先卸載，再用新設定載入。</p>
-                    <p><strong>關鍵參數:</strong> <code>model_name</code>, <code>engine</code>, <code>quantization</code>, <code>device_map</code>, <code>max_memory</code>。</p>
+                    <p><strong>關鍵參數:</strong> <code>model_name</code>, <code>engine</code>, <code>quantization</code>, <code>device_map</code>, <code>max_memory</code>, <code>gpu_indexes</code>（見<a href="#gpu-selection">指定顯卡</a>）。</p>
                 </div>
 
                 <div class="card">
@@ -438,13 +484,14 @@
                     <code>POST /inference/unload_model</code>
                     <p><strong>行為:</strong> 同步。</p>
                     <p>終止 Worker Process 並釋放所有 GPU/CPU 記憶體。</p>
+                    <p>回傳 <code>{"status", "message", "slot_save_summary"}</code>。Strata 的 <code>slot_save_summary</code> 表示對話有沒有存下來給下次載入：<code>{"saved": true, "tokens"}</code>；Strata 拒絕存檔時（例如可用 RAM 不足）為 <code>{"saved": false, "reason"}</code>。不論哪一種都會照常卸載。模型睡著時，回報的是睡眠前那一次存檔（<code>"before_sleep": true</code>）。其他 engine 為 <code>null</code>。</p>
                 </div>
 
                 <div class="card">
                     <h3>3. 檢查狀態 (Check Status)</h3>
                     <code>GET /inference/status</code>
                     <p><strong>行為:</strong> 同步。</p>
-                    <p>返回是否載入完成、當前引擎、OOM 錯誤訊息、Device Map 分配統計。</p>
+                    <p>返回是否載入完成、當前引擎、OOM 錯誤訊息、Device Map 分配統計。<code>gpu_indexes</code> 與 <code>gpu_devices</code> 說明載入用的是哪幾張顯卡。</p>
                 </div>
 
                 <div class="card">
@@ -453,6 +500,7 @@
                     <p><strong>行為:</strong> 支援串流 (SSE) 與非串流，完全相容 OpenAI API 格式。</p>
                     <p>支援 Session 記憶、Tool Call、多模態。</p>
                     <p><strong>關鍵參數:</strong> <code>messages</code>, <code>stream</code>, <code>session_id</code>, <code>enable_thinking</code>, <code>tools</code>。</p>
+                    <p><strong>錯誤:</strong> 沒有載入模型時回 HTTP 400「Model not loaded」；請求帶 <code>tools</code> 時回 503（agent 應該重試：GPU 借給其他程式期間模型可能只是暫時卸載）。engine 的 server 拒絕請求本身時（例如 llama.cpp 的 prompt 超過 <code>n_ctx</code>），照原狀態碼（400、413 或 422）回傳，<code>detail</code> 是 engine 的訊息。串流時同樣的錯誤以 SSE 的 <code>error</code> 事件送出，type 為 <code>invalid_request_error</code>。507 是記憶體不足，其他失敗為 500。</p>
                 </div>
 
                 <div class="card deprecated-card">
@@ -496,7 +544,7 @@
                 <div class="card">
                     <h3>11. 模型睡眠</h3>
                     <code>POST /inference/sleep</code>
-                    <p>不卸載模型而釋放 GPU，例如讓給 ComfyUI。Body 為 <code>{"mode": "wait"}</code>（預設：等進行中的生成結束）或 <code>{"mode": "abort"}</code>。vLLM（<code>vllm_enable_sleep_mode</code>）：權重移到 pinned CPU 記憶體，KV cache 丟棄。Strata（固定可睡眠）：engine 的 VRAM 複製到主機 RAM，對話保留。回傳 <code>{"sleeping", "changed", "seconds"}</code>；重複呼叫不會改變狀態。載入的 engine 或設定不支援睡眠時回 HTTP 409。</p>
+                    <p>不卸載模型而釋放 GPU，例如讓給 ComfyUI。Body 為 <code>{"mode": "wait"}</code>（預設：等進行中的生成結束）或 <code>{"mode": "abort"}</code>。vLLM（<code>vllm_enable_sleep_mode</code>）：權重移到 pinned CPU 記憶體，KV cache 丟棄。Strata（固定可睡眠）：engine 的 VRAM 複製到主機 RAM，對話保留，並先存檔給下次載入，睡著時卸載也不會遺失。回傳 <code>{"sleeping", "changed", "seconds"}</code>；重複呼叫不會改變狀態。載入的 engine 或設定不支援睡眠時回 HTTP 409。</p>
                 </div>
 
                 <div class="card">
@@ -681,7 +729,7 @@ payload = {
                 <li>Client 發送 <code>POST /v1/chat/completions</code>（帶 <code>messages</code>, <code>stream=True</code>, <code>session_id</code>）。</li>
                 <li><code>app.py</code> 執行 Prompt 組裝：
                     <ul>
-                        <li>若有 <code>session_id</code>，透過 <code>session_manager</code> 取得歷史（最多 6 則訊息，約 3 輪對話）。</li>
+                        <li>用戶端自己送來的訊息全部照用，與 OpenAI API 相同：上下文長度由用戶端自行管理。只有請求本身不帶歷史、且有 <code>session_id</code> 時，才透過 <code>session_manager</code> 取得儲存的歷史（最多 6 則訊息，約 3 輪對話）。</li>
                         <li>解析 <code>enable_thinking</code> 並套用 Model-aware 生成參數（如 Qwen3.5 自動調整 temperature/top_p/top_k/repetition_penalty）。</li>
                     </ul>
                 </li>
@@ -778,8 +826,14 @@ payload = {
   "max_tokens": 2048,
   "session_id": "user-123",           // 啟用多輪對話記憶
   "reset_history": false,             // 是否清除歷史後重新開始
-  "enable_thinking": false            // 思考模式（DeepSeek/QwQ）
+  "enable_thinking": false,           // 思考模式（DeepSeek/QwQ）
+  "strata_checkpoint": false,         // 僅 Strata：一次性呼叫不留 checkpoint
+  "strata_prefix": {"messages": 2}    // 僅 Strata：把快取釘在前 2 則訊息之後
 }</code></pre>
+            <p><code>strata_checkpoint</code> 與 <code>strata_prefix</code> 只有 Strata 會讀。AST 會送給 Strata，以及 llama-server（可透過 <code>llama_server_url</code> 接外部 Strata）；vLLM 不會收到。
+            不會被後續請求延伸的旁支呼叫（分類器、裁判）請帶 <code>"strata_checkpoint": false</code>，避免它取代對話下一輪要重用的 checkpoint。
+            <code>strata_prefix</code> 可用 <code>{"messages": K}</code>、<code>{"message": I, "chars": N}</code> 或 <code>{"tokens": N}</code>，標出 Strata 要固定保留的共用前綴。
+            因為它以訊息計數，若 AST 改動了它涵蓋的訊息（例如請求沒有 system 時補上預設 system prompt），就會略過不送並記錄在 log。</p>
 
             <h3>MemoryEstimateRequest — 記憶體估算</h3>
             <pre><code>{

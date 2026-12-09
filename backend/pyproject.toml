@@ -25,20 +25,20 @@ dependencies = [
   "numpy==2.2.6",
   "pillow==13.0.0", # ML / inference / training
   # torch (+cu130 / +xpu variants) comes from the cuda/xpu extras below
-  "transformers==5.16.1", # vllm 0.32.0 asks for >=5.16.1,<5.20
+  "transformers==5.25.1", # the vllm nightly asks for >=5.16.1,<5.26
   # Required to keep MXFP4 checkpoints (gpt-oss) packed. Without it transformers'
   # Mxfp4HfQuantizer silently dequantizes the experts to bf16, turning the 65 GB
-  # gpt-oss-120b checkpoint into a 233 GB model. transformers 5.15.0 accepts
-  # 0.16.0 <= kernels < 0.17.0; do not bump past that without checking
+  # gpt-oss-120b checkpoint into a 233 GB model. transformers 5.25.1 accepts
+  # 0.19.1 <= kernels < 0.20.0; do not bump past that without checking
   # KERNELS_MAX_VERSION in transformers/utils/import_utils.py.
-  "kernels==0.16.1",
+  "kernels==0.19.1",
   "trl==1.10.0",
   "peft==0.20.0",
   "accelerate==1.14.0",
-  "datasets==5.0.1",
+  "datasets==5.1.0", # 5.0.1 caps huggingface-hub <2.0, which the vllm nightly needs
   "bitsandbytes==0.50.1",
   "safetensors==0.8.0",
-  "huggingface-hub==1.31.0", # vllm 0.32.0 asks for >=1.31.0
+  "huggingface-hub==2.6.0", # the vllm nightly asks for >=2.0.0
   "gguf==0.19.0",
   "openai==3.0.0",
   "openai-harmony==0.0.8",
@@ -55,7 +55,7 @@ description = "Add your description here"
 name = "service"
 readme = "README.md"
 requires-python = ">=3.12"
-version = "0.7.1"
+version = "0.8.0"
 
 [project.optional-dependencies]
 # RAG with Chroma as the vector store (RAG_BACKEND=chroma); without it RAG stays on SQLite.
@@ -64,19 +64,22 @@ version = "0.7.1"
 chroma = [
   "chromadb==1.5.9",
 ]
-# CUDA (NVidia): pulls the +cu130 variants from the PyTorch CUDA index.
-# torch is 2.13.0 to satisfy the vllm extra below. The xpu extra is at 2.14.0, which
-# vllm-xpu 0.32.0 asks for; the two never meet in one venv (see conflicts).
+# CUDA (NVidia): pulls the +cu132 variants from the PyTorch CUDA index.
+# torch is 2.15.0, the same release as the xpu extra (the vllm-xpu nightly pins it). The
+# CUDA vllm nightly pins 2.14.0 instead; [[tool.uv.dependency-metadata]] lifts that pin.
+# Its native ops are built against torch's stable ABI, and Qwen2.5-0.5B and Qwen4-FP8
+# both ran on it. torch 2.15 is built for CUDA 13.2 only (no cu130 wheels), which is why
+# the toolkit pins below are 13.2 as well.
 cuda = [
-  "torch==2.13.0+cu130",
-  "torchvision==0.28.0+cu130",
-  # torchaudio has not followed torch's version numbering; 2.11.0 is the newest that exists.
-  "torchaudio==2.11.0+cu130",
+  "torch==2.15.0+cu132",
+  "torchvision==0.29.2+cu132",
+  # torchaudio has not followed torch's version numbering; the vllm nightly pins 2.11.1.
+  "torchaudio==2.11.1+cu132",
   # CUDA-only: the package compiles a CUDA extension, so it must not be pulled in
   # by the xpu extra (the cuda/xpu conflict declared under [tool.uv] keeps them apart).
   "causal-conv1d==1.6.2.post1; sys_platform == 'linux'",
   # The nvcc toolchain, pinned to the same CUDA minor as the runtime torch brings.
-  # torch==2.13.0+cu130 holds nvidia-cuda-runtime and -nvrtc at 13.0.x, but nothing
+  # torch==2.15.0+cu132 holds nvidia-cuda-runtime and -nvrtc at 13.2.x, but nothing
   # pinned the compiler, so it floated to the newest release (13.3, now 13.4) and
   # nvcc refused to compile against 13.0 headers:
   #
@@ -94,9 +97,9 @@ cuda = [
   # causal-conv1d finds /usr/local/cuda first and that is internally consistent.
   # Only a machine with just a driver -- which is most of them -- assembles the
   # mismatched set, and then fails after several gigabytes have downloaded.
-  "nvidia-cuda-nvcc==13.0.88; sys_platform == 'linux'",
-  "nvidia-nvvm==13.0.88; sys_platform == 'linux'",
-  "nvidia-cuda-crt==13.0.88; sys_platform == 'linux'",
+  "nvidia-cuda-nvcc==13.2.86; sys_platform == 'linux'",
+  "nvidia-nvvm==13.2.86; sys_platform == 'linux'",
+  "nvidia-cuda-crt==13.2.86; sys_platform == 'linux'",
   # CCCL (nv/target, cub, thrust) is part of a toolkit too, and llama.cpp's CUDA build
   # includes it from cuda_fp16.h. It used to arrive only through vllm (humming-kernels[cu13],
   # unbounded, so at 13.3), which left TRUSTA_SETUP_VLLM=0 failing with
@@ -105,7 +108,15 @@ cuda = [
   #
   # and the default install pairing 13.3 headers with the 13.0 compiler. Pinned here
   # with the rest of the toolchain.
-  "nvidia-cuda-cccl==13.0.85; sys_platform == 'linux'",
+  "nvidia-cuda-cccl==13.2.86; sys_platform == 'linux'",
+  # nvml.h, which llama.cpp's ggml-cuda.cu includes since it reads the GPU through NVML
+  # (b12977; it loads the library at run time, so only the header is needed). Without it a
+  # machine with no system toolkit stopped the llama build with
+  #
+  #   ggml-cuda.cu:100:10: fatal error: nvml.h: No such file or directory
+  #
+  # Installs to nvidia/cu13/include beside the other headers, where CUDA_HOME points.
+  "nvidia-nvml-dev==13.2.86; sys_platform == 'linux'",
 ]
 # vLLM inference backend. Linux + CUDA only (no Windows wheels), so setup_env adds this
 # extra alongside `cuda` and never alongside `xpu`.
@@ -113,49 +124,60 @@ cuda = [
 # This extra drives the torch, fastapi and numpy pins above, so upgrading it is a
 # whole-project change: check what the new release does to those three first.
 vllm = [
-  # 0.32.0 for the advisories open against 0.28.0. It asks for transformers >=5.16.1,<5.20,
-  # which is what moves the transformers pin; torch stays at 2.13.0 and fastapi and numpy
-  # stay inside its ranges. Never below 0.28.0: the Gemma4 arch convertor in 0.27.1 reads
+  # A main-branch nightly (0.35.0rc1.dev342+gc0e35334b), not a release: Qwen4 (qwen4_moe, vLLM PR
+  # #71659, 2026-12-04) is in no release yet; 0.33.0 and 0.34.0 refuse the model. The
+  # wheel comes from vLLM's per-commit index (see [tool.uv.sources]); move to the first
+  # release that has it. Its kernels are built with CUDA 13.2, so the default FlashAttention
+  # path needs an NVIDIA driver for CUDA 13.2 or newer (R580 fails with
+  # cudaErrorUnsupportedPtxVersion; vLLM issue #67177). AST requires that driver rather
+  # than forcing Triton attention, which ran Qwen4 but is not vLLM's tuned path; the error
+  # classifier reports the old driver as driver_too_old. It asks for transformers
+  # >=5.16.1,<5.26 and huggingface_hub>=2.0, which is what moves those pins; fastapi and
+  # numpy stay inside its ranges. Never below 0.28.0: the Gemma4 arch convertor in 0.27.1 reads
   # head_dim off the global text config, which Transformers >= 5.15.0 refuses for a
   # heterogeneous model. gemma-4-E4B is heterogeneous for real -- 35 sliding layers at
   # head_dim 256 and 7 full-attention layers at 512 -- so the read raises
   # AmbiguousGlobalPerLayerAttributeError and every gemma-4 load fails at startup.
-  "vllm==0.32.0; sys_platform == 'linux'",
+  "vllm==0.35.0rc1.dev342+gc0e35334b; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 # The same vLLM release built for Intel XPU, from vLLM's own index (PyPI carries only the
 # CUDA build, which is all the `vllm` extra above can ever resolve to). setup_env adds this
 # alongside `xpu`, as it adds `vllm` alongside `cuda`; the two never meet (see conflicts).
-# It asks for torch==2.14.0 -- one release ahead of the CUDA build, which pins 2.13.0 --
-# which the xpu extra's 2.14.0+xpu satisfies, and for triton==3.8.0+xpu, a shim on the same
-# index that only requires triton-xpu==3.8.0 -- what the xpu extra installs anyway. Its
-# kernels (vllm-xpu-kernels) come from PyPI.
+# It asks for torch==2.15.0, which the xpu extra's 2.15.0+xpu satisfies, and for
+# triton==3.9.0+xpu, a shim from the same commit's index that only requires
+# triton-xpu==3.9.0 -- what the xpu extra installs anyway. Its kernels (vllm-xpu-kernels
+# 0.1.18) are published only as a GitHub release asset, not on PyPI.
 vllm-xpu = [
-  # The same release as the `vllm` extra, for the same advisories.
-  "vllm==0.32.0+xpu; sys_platform == 'linux'",
+  # The same nightly as the `vllm` extra, for Qwen4.
+  "vllm==0.35.0rc1.dev342+gc0e35334b.xpu; sys_platform == 'linux' and platform_machine == 'x86_64'",
   # Named here only so its source below can be tied to this extra (uv requires that).
-  "triton==3.8.0+xpu; sys_platform == 'linux'",
+  "triton==3.9.0+xpu; sys_platform == 'linux'",
   # The xpu extra's torch, repeated: uv resolves every extra on its own as well as
   # together, and alone this one would take PyPI's CUDA torch, whose triton 3.7.1 the
   # shim above cannot satisfy. Kept identical to the xpu extra below.
-  "torch==2.14.0+xpu; sys_platform == 'linux'",
-  "torchvision==0.29.0+xpu; sys_platform == 'linux'",
+  "torch==2.15.0+xpu; sys_platform == 'linux'",
+  "torchvision==0.29.1+xpu; sys_platform == 'linux'",
   "torchaudio==2.11.0+xpu; sys_platform == 'linux'",
-  "triton-xpu==3.8.0; sys_platform == 'linux'",
+  "triton-xpu==3.9.0; sys_platform == 'linux'",
   # vLLM imports torchcodec at startup, and PyPI's build links CUDA's libnvrtc: on an
   # Intel host vLLM died with "libnvrtc.so.13: cannot open shared object file". The
   # PyTorch XPU index carries the same release built without CUDA.
   "torchcodec==0.16.0+cpu; sys_platform == 'linux'",
+  # Pinned exactly by the nightly above; named here so its GitHub source below applies.
+  "vllm-xpu-kernels==0.1.18; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 # Intel XPU (Arc / iGPU): pulls the +xpu variants from the PyTorch XPU index; works on Linux and Windows.
-# torch 2.14.0+xpu (for vllm-xpu 0.32.0) bundles the oneAPI 2026.1.0 runtime. Intel's
+# torch 2.15.0+xpu is what the vllm-xpu nightly asks for. No torchvision 0.30 is built for
+# XPU yet; 0.29.1 declares torch>=2.14.0. The driver notes below were written for 2.14
+# (oneAPI 2026.1.0 runtime) and have not been rechecked for 2.15. Intel's
 # PyTorch 2.14 prerequisites ask for graphics driver 32.0.101.8801 or newer on Windows and
 # WSL2 hosts, the same as 2.13, and for the latest client driver on native Linux, with no
 # version number — scripts/xpu_smoke.py is what catches a driver that is too old.
 xpu = [
-  "torch==2.14.0+xpu",
-  "torchvision==0.29.0+xpu",
+  "torch==2.15.0+xpu",
+  "torchvision==0.29.1+xpu",
   "torchaudio==2.11.0+xpu",
-  "triton-xpu==3.8.0",
+  "triton-xpu==3.9.0",
 ]
 
 [dependency-groups]
@@ -247,7 +269,7 @@ quote-style = "double" # Quote style, double quotes are default
 [[tool.uv.index]]
 explicit = true
 name = "pytorch-cuda"
-url = "https://download.pytorch.org/whl/cu130"
+url = "https://download.pytorch.org/whl/cu132"
 
 [[tool.uv.index]]
 explicit = true
@@ -259,11 +281,11 @@ explicit = true
 name = "pytorch-whl"
 url = "https://download.pytorch.org/whl"
 
-# vLLM's per-release index; this path holds the 0.32.0 XPU build and its triton shim.
+# vLLM's per-commit index for the nightly's XPU build; it holds the triton shim.
 [[tool.uv.index]]
 explicit = true
 name = "vllm-xpu"
-url = "https://wheels.vllm.ai/0.32.0/xpu"
+url = "https://wheels.vllm.ai/c0e35334b8c4c904f45bd41eea3035a6634377d4/xpu"
 
 [tool.uv.sources]
 torch = [
@@ -283,7 +305,13 @@ torchvision = [
 ]
 triton-xpu = {index = "pytorch-whl"}
 # Only for vllm-xpu; with any other extra both resolve from PyPI as before.
-vllm = [{index = "vllm-xpu", extra = "vllm-xpu"}]
+vllm = [
+  {url = "https://wheels.vllm.ai/c0e35334b8c4c904f45bd41eea3035a6634377d4/vllm-0.35.0rc1.dev342%2Bgc0e35334b-cp38-abi3-manylinux_2_28_x86_64.whl", extra = "vllm"},
+  {url = "https://wheels.vllm.ai/c0e35334b8c4c904f45bd41eea3035a6634377d4/vllm-0.35.0rc1.dev342%2Bgc0e35334b.xpu-cp38-abi3-manylinux_2_34_x86_64.whl", extra = "vllm-xpu"},
+]
+vllm-xpu-kernels = [
+  {url = "https://github.com/vllm-project/vllm-xpu-kernels/releases/download/v0.1.18/vllm_xpu_kernels-0.1.18-cp38-abi3-manylinux_2_28_x86_64.whl", extra = "vllm-xpu"},
+]
 torchcodec = [{index = "pytorch-xpu", extra = "vllm-xpu"}]
 triton = [{index = "vllm-xpu", extra = "vllm-xpu"}]
 
@@ -336,3 +364,118 @@ exclude = [
 typeCheckingMode = "basic"
 venv = ".venv"
 venvPath = "."
+
+# The CUDA vllm nightly's own metadata, verbatim except torch==2.14.0 -> torch==2.15.0, so
+# CUDA runs the same torch release as the XPU build (which pins 2.15.0). Scoped to this
+# exact version: the XPU wheel (".xpu" local version) keeps its own metadata. uv overrides
+# cannot do this, because they cannot be scoped to one extra and would drop torch+xpu.
+# Regenerate the list from the wheel's METADATA when the vllm pin moves.
+[[tool.uv.dependency-metadata]]
+name = "vllm"
+version = "0.35.0rc1.dev342+gc0e35334b"
+requires-python = ">=3.11,<3.15"
+requires-dist = [
+  "regex",
+  "cachetools",
+  "psutil",
+  "sentencepiece",
+  "numpy",
+  "requests>=2.33.0",
+  "certifi>=2026.10.19",
+  "tqdm",
+  "blake3",
+  "py-cpuinfo",
+  "transformers<5.26.0,>=5.16.1",
+  "huggingface_hub>=2.0.0",
+  "tokenizers>=0.23.3",
+  "safetensors>=0.6.2",
+  "protobuf!=6.30.*,!=6.31.*,!=6.32.*,!=6.33.0.*,!=6.33.1.*,!=6.33.2.*,!=6.33.3.*,!=6.33.4.*,>=5.29.6; platform_machine != \"s390x\"",
+  "protobuf==7.36.1; platform_machine == \"s390x\"",
+  "fastapi[standard]<0.137.0,>=0.133.0",
+  "starlette>=1.0.1",
+  "aiohttp>=3.14.4",
+  "multidict>=6.9.1",
+  "openai>=2.25.0",
+  "pydantic>=2.12.0",
+  "orjson>=3.11.6",
+  "prometheus_client>=0.18.0",
+  "pillow>=13.0.0",
+  "prometheus-fastapi-instrumentator>=8.0.0",
+  "tiktoken>=0.6.0",
+  "llguidance<1.8.0,>=1.7.0; platform_machine == \"x86_64\" or platform_machine == \"arm64\" or platform_machine == \"aarch64\" or platform_machine == \"ppc64le\" or platform_machine == \"s390x\"",
+  "outlines_core==0.2.14",
+  "lark==1.2.2",
+  "xgrammar==0.2.9; platform_machine == \"x86_64\" or platform_machine == \"aarch64\" or platform_machine == \"arm64\" or platform_machine == \"s390x\" or platform_machine == \"ppc64le\"",
+  "typing_extensions>=4.10",
+  "filelock>=4.2.4",
+  "partial-json-parser",
+  "jsonschema>=4.23.0",
+  "pyzmq>=25.0.0",
+  "msgspec",
+  "mistral_common[image]>=1.13.0",
+  "opencv-python-headless>=4.13.0",
+  "pyyaml",
+  "six>=1.16.0; python_version > \"3.11\"",
+  "setuptools<81.0.0,>=78.1.1; python_version > \"3.11\"",
+  "einops",
+  "compressed-tensors==0.20.1",
+  "depyf==0.20.0",
+  "cloudpickle",
+  "watchfiles",
+  "python-json-logger",
+  "ninja",
+  "pybase64",
+  "cbor2",
+  "ijson",
+  "setproctitle",
+  "oss-harmony>=0.0.11",
+  "anthropic>=0.71.0",
+  "model-hosting-container-standards<1.0.0,>=0.1.14",
+  "mcp<3.0.0,>=2.2.0",
+  "opentelemetry-sdk>=1.45.1",
+  "opentelemetry-api>=1.45.1",
+  "opentelemetry-exporter-otlp>=1.45.1",
+  "opentelemetry-semantic-conventions-ai>=0.4.1",
+  "numba==0.65.0",
+  "torch==2.15.0",
+  "torchaudio==2.11.1",
+  "torchvision==0.29.2",
+  "torchcodec>=0.16",
+  "PyNvVideoCodec>=2.2.4",
+  "flashinfer-python==0.7.6.post1",
+  "apache-tvm-ffi==0.1.11",
+  "tilelang==0.1.12",
+  "nvidia-cudnn-frontend>=1.33.0",
+  "nvtx==0.2.15",
+  "fastsafetensors>=0.3.3",
+  "instanttensor>=0.2.2",
+  "nvidia-cutlass-dsl[cu13]==4.8.0",
+  "quack-kernels==0.6.5",
+  "tokenspeed-mla==2.0.3; platform_system == \"Linux\"",
+  "humming-kernels[cu13]==0.1.20",
+  "zentorch==2.14.0.3; extra == \"zen\"",
+  "pandas; extra == \"bench\"",
+  "matplotlib; extra == \"bench\"",
+  "seaborn; extra == \"bench\"",
+  "datasets; extra == \"bench\"",
+  "scipy; extra == \"bench\"",
+  "plotly; extra == \"bench\"",
+  "tensorizer==2.12.1; extra == \"tensorizer\"",
+  "fastsafetensors>=0.3.3; extra == \"fastsafetensors\"",
+  "instanttensor>=0.2.2; extra == \"instanttensor\"",
+  "runai-model-streamer[azure,gcs,s3]>=0.17.1; extra == \"runai\"",
+  "av; extra == \"audio\"",
+  "scipy; extra == \"audio\"",
+  "soundfile; extra == \"audio\"",
+  "soxr; extra == \"audio\"",
+  "mistral_common[audio]; extra == \"audio\"",
+  "nvidia-deepstream-videodecode-cu13>=9.0.2; extra == \"deepstream\"",
+  "cvcuda-cu13==0.19.0; extra == \"cvcuda\"",
+  "helion==1.4.0; extra == \"helion\"",
+  "smg-grpc-servicer[vllm]>=0.5.2; extra == \"grpc\"",
+  "opentelemetry-sdk>=1.26.0; extra == \"otel\"",
+  "opentelemetry-api>=1.26.0; extra == \"otel\"",
+  "opentelemetry-exporter-otlp>=1.26.0; extra == \"otel\"",
+  "opentelemetry-semantic-conventions-ai>=0.4.1; extra == \"otel\"",
+  "vllm-gguf-plugin>=0.0.2; extra == \"extra-quant\"",
+]

@@ -67,6 +67,9 @@ class ModelManager:
     _unloading = 0
     _unloading_guard = Lock()
 
+    # The GPUs /inference/status reports for the current load (gpu_selection.GpuPlan.devices).
+    gpu_devices: list[dict[str, Any]] | None = None
+
     def __new__(cls) -> "ModelManager":
         """Return the process-wide singleton instance."""
         if cls._instance is None:
@@ -113,6 +116,9 @@ class ModelManager:
         # that long, and then see a half-unloaded model as loaded.
         self._unloading = 0
         self._unloading_guard = Lock()
+        # What the save before the last Strata sleep did: an unload while asleep keeps that
+        # save, since the engine cannot save without waking (F-0066).
+        self._presleep_save: dict[str, Any] | None = None
 
         self._initialized = True
 
@@ -372,6 +378,38 @@ class ModelManager:
             raise RuntimeError(f"Strata {path} failed (HTTP {response.status_code}): {message}")
         return body
 
+    async def _strata_save_before_sleep(self, config: InferenceConfig) -> dict[str, Any]:
+        """
+        Save the Strata conversation to the file the next load restores from.
+
+        Done here because once asleep the engine cannot save without waking, which takes
+        back the VRAM another program was lent; an unload during the sleep then keeps this
+        save. A failed save does not stop the sleep (the GPU is still wanted elsewhere):
+        it is logged and reported by the next unload.
+        """
+        filename = self.inference_process.strata_slot_file
+        if not filename:
+            return {"saved": False, "reason": "the engine did not report its slot file"}
+        root = resolve_server_endpoint(config)["base_url"].removesuffix("/v1")
+        try:
+            # 0.4-1.9 s measured on a 64K-context model; the generous limit is the worker's
+            async with httpx2.AsyncClient(timeout=600) as http:
+                response = await http.post(
+                    f"{root}/slots/0?action=save", json={"filename": filename}
+                )
+            body = response.json() if response.content else {}
+        except (httpx2.HTTPError, ValueError) as e:
+            return {"saved": False, "reason": str(e)}
+        if response.status_code == 200:
+            return {"saved": True, "tokens": (body or {}).get("n_saved")}
+        from .inference.engines.strata_engine import strata_error_message
+
+        return {
+            "saved": False,
+            "reason": strata_error_message(body),
+            "http_status": response.status_code,
+        }
+
     async def _vllm_admin(
         self, config: InferenceConfig, method: str, path: str, http_timeout: float
     ) -> Any:  # noqa: ANN401 - decoded JSON body or None
@@ -412,6 +450,15 @@ class ModelManager:
                 # "abort" ends this service's in-flight generations first.
                 if mode == "abort":
                     self._signal_async_stop(None)
+                self._presleep_save = await self._strata_save_before_sleep(config)
+                if self._presleep_save["saved"]:
+                    logger.info("Strata: saved the conversation before the sleep")
+                else:
+                    logger.warning(
+                        "Strata: the conversation was not saved before the sleep, so an "
+                        "unload while asleep loses it: %s",
+                        self._presleep_save.get("reason"),
+                    )
                 report = await self._strata_admin(config, "POST", "/sleep", http_timeout=900)
                 logger.info("Strata sleep: %s", report)
             else:
@@ -515,12 +562,26 @@ class ModelManager:
             self._start_kv_disk_janitor(config)
         return True
 
-    def start_loading(self, config: InferenceConfig) -> bool:
-        """Public entry: staged load — set config immediately, load weights in the worker process."""
+    def start_loading(
+        self,
+        config: InferenceConfig,
+        gpu_selection: dict[str, Any] | None = None,
+        gpu_devices: list[dict[str, Any]] | None = None,
+    ) -> bool:
+        """
+        Public entry: staged load — set config immediately, load weights in the worker process.
+
+        ``gpu_selection`` is the worker's part of the load's gpu_indexes plan, and
+        ``gpu_devices`` the GPUs /inference/status reports for it (see gpu_selection).
+        """
         self.prepare_config(config)
+        self.gpu_devices = gpu_devices
 
         # Load the model in the separate process
-        self.inference_process.load_model(config)
+        if gpu_selection:
+            self.inference_process.load_model(config, gpu_selection)
+        else:
+            self.inference_process.load_model(config)
 
         return True
 
@@ -535,15 +596,27 @@ class ModelManager:
 
             if not status.get("loaded") and not status.get("is_loading"):
                 logger.info("No model loaded to unload (idempotent success).")
-                return {"status": "success", "message": "No model loaded"}
+                return {
+                    "status": "success",
+                    "message": "No model loaded",
+                    "slot_save_summary": None,
+                }
 
             logger.info("Unloading model...")
 
             # Unload the model inside the worker process
+            was_sleeping = self._sleeping
+            self.inference_process.last_slot_save = None
             self.inference_process.unload_model()
+            saved = self.inference_process.last_slot_save
+            if was_sleeping and saved and saved.get("asleep"):
+                # the engine kept the save made before the sleep: report how that one went
+                saved = {**(self._presleep_save or {"saved": False}), "before_sleep": True}
+            self._presleep_save = None
 
             self.config = None
             self.pending_config = None
+            self.gpu_devices = None
             self._sleeping = False
             # Close the cached async client (and any pending stale ones) so the
             # httpx2 keep-alive connections are released rather than leaked. This
@@ -552,7 +625,14 @@ class ModelManager:
             self._close_async_clients_best_effort()
 
             logger.info("✅ Model unloaded successfully")
-            return {"status": "success", "message": "Model unloaded successfully"}
+            # Strata: whether the conversation was saved for the next load. The unload goes
+            # ahead when it was not (a save refused for lack of RAM, F-0067): the unload is
+            # what frees that RAM. None for engines that save nothing.
+            return {
+                "status": "success",
+                "message": "Model unloaded successfully",
+                "slot_save_summary": saved,
+            }
 
     def stop_generation(self, request_id: str | None = None) -> dict:
         """
@@ -795,6 +875,7 @@ class ModelManager:
         tool_choice: Any | None = None,  # noqa: ANN401 - OpenAI-style tool selection, passed through
         request_id: str | None = None,
         strata_amx: bool | None = None,
+        strata_hints: dict[str, Any] | None = None,
     ) -> dict:
         """Async non-stream generation via direct HTTP (server engines only)."""
         if not self.is_loaded():
@@ -814,6 +895,8 @@ class ModelManager:
             tool_choice=tool_choice,
             strata_amx=strata_amx,
         )
+        if strata_hints:
+            params["strata_hints"] = strata_hints
         await self._ensure_awake()
         client = await self._acquire_async_client()
         messages = self._as_messages(prompt, system_prompt)
@@ -874,6 +957,7 @@ class ModelManager:
         tool_choice: Any | None = None,  # noqa: ANN401 - OpenAI-style tool selection, passed through
         request_id: str | None = None,
         strata_amx: bool | None = None,
+        strata_hints: dict[str, Any] | None = None,
     ) -> AsyncIterator[dict]:
         """Async streaming generation via direct HTTP (server engines only)."""
         if not self.is_loaded():
@@ -893,6 +977,8 @@ class ModelManager:
             tool_choice=tool_choice,
             strata_amx=strata_amx,
         )
+        if strata_hints:
+            params["strata_hints"] = strata_hints
         await self._ensure_awake()
         client = await self._acquire_async_client()
         messages = self._as_messages(prompt, system_prompt)
@@ -956,6 +1042,14 @@ class ModelManager:
             # llama.cpp splits -c across its -np slots, so callers deriving the
             # per-request window need the slot count alongside n_ctx.
             "llama_server_np": cfg.llama_server_np if cfg else None,
+            # The card the load was pinned to, whether the request named it or this service chose it
+            # (see llama_devices.resolve_llama_device). Without it a page reload cannot say which
+            # card a loaded model is on, and on two cards that is the question.
+            "llama_server_device": cfg.llama_server_device if cfg else None,
+            # The GPUs the request selected, in /system/resources numbering, and the ones the
+            # load runs on as far as this service can tell: a page reload shows them again.
+            "gpu_indexes": cfg.gpu_indexes if cfg else None,
+            "gpu_devices": self.gpu_devices if cfg else None,
             "llama_server_extra_args": cfg.llama_server_extra_args if cfg else None,
             # Which fields extra_args overrode, so a reader can tell an effective
             # value apart from the one the load request asked for.

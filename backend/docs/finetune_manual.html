@@ -309,7 +309,7 @@
                 OutputDir -- "7. register" --> MR["ModelRegistry"]
                 MR --> Registry[("models_registry.json")]
 
-                Worker -- "num_gpus &gt; 1" --> DS["deepspeed --num_gpus=N<br/>training_script.py"]
+                Worker -- "num_gpus &gt; 1" --> DS["deepspeed --include localhost:GPUs<br/>training_script.py"]
 
                 Worker == "structured events" ==> JL["JobLogWriter"]
                 JL --> EV[("LOG_DIR/training/JOB_ID/<br/>events.jsonl · training.log · meta.json")]
@@ -929,6 +929,9 @@ for log in history["logs"]:
                 <strong>Intel XPU:</strong> DeepSpeed is not supported on Intel GPUs. That covers <code>use_deepspeed</code> and multi-GPU training (<code>num_gpus</code> &gt; 1), which is launched through DeepSpeed; the backend refuses both with a 501 before training starts. Fine-tune on one Intel GPU with DeepSpeed off.
             </div>
 
+            <h3>Choosing the GPUs</h3>
+            <p><code>gpu_indexes</code> picks the cards to train on by the index <code>GET /system/resources</code> gives them, as <code>POST /inference/load_model</code> does; <code>num_gpus</code> is then derived from it, and a different <code>num_gpus</code> is refused with 400. Without it, a run uses the first <code>num_gpus</code> NVIDIA cards the service may use. If the service runs with <code>CUDA_VISIBLE_DEVICES</code>, that limits both: a hidden card, or more GPUs than are visible, is refused with 400 before training starts. More than one card needs NVIDIA GPUs.</p>
+
             <h3>The four built-in profiles</h3>
             <table>
                 <thead>
@@ -1001,7 +1004,7 @@ MASTER_ADDR=127.0.0.1
 MASTER_PORT=29500
 DS_SKIP_CUDA_CHECK=1          # Skip the CUDA version check
 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True  # Reduce memory fragmentation
-CUDA_VISIBLE_DEVICES=0        # Force the use of GPU 0 (avoids multi-GPU PEFT issues)</code></pre>
+CUDA_VISIBLE_DEVICES=&lt;one GPU&gt; # The selected GPU, else the first the service may use (avoids multi-GPU PEFT issues)</code></pre>
         </section>
 
         <!-- ================================================================ -->
@@ -1094,7 +1097,7 @@ CUDA_VISIBLE_DEVICES=0        # Force the use of GPU 0 (avoids multi-GPU PEFT is
             <div class="card">
                 <h3>❌ Training Error: RuntimeError / CUBLAS_STATUS_ALLOC_FAILED</h3>
                 <p><strong>Cause:</strong> a PEFT device-placement problem in a multi-GPU environment.</p>
-                <p><strong>Fix:</strong> the worker process already sets <code>CUDA_VISIBLE_DEVICES=0</code> so that only GPU 0 is used. To use multiple GPUs, switch to DeepSpeed distributed training.</p>
+                <p><strong>Fix:</strong> the worker process already sets <code>CUDA_VISIBLE_DEVICES</code> to one GPU so that only that GPU is used. To use multiple GPUs, switch to DeepSpeed distributed training.</p>
             </div>
 
             <div class="card">

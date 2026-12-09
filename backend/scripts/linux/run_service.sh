@@ -27,4 +27,26 @@ fi
 cd "$PROJECT_ROOT"
 
 # Start the service - the app.py entrypoint reads all settings from service/settings.py
-exec "$VENV_PATH/bin/python" -m service.app
+SERVICE_CMD=("$VENV_PATH/bin/python" -m service.app)
+
+# In a scope of its own, so /system/resources?scope=process can count every process the
+# service starts, including one whose parent exits first: the kernel reparents it to
+# init and the process tree loses it, but it stays in the cgroup. The backend trusts the
+# cgroup only by this name prefix (SystemMonitor._SERVICE_SCOPE_PREFIX). --scope execs
+# the command directly, so the PID, the environment and Ctrl-C all behave as before.
+#
+# Probed first because a failing systemd-run would take the service down with it. It
+# fails without a user manager (an SSH login without lingering) and without systemd at
+# all (containers); the service then starts as it always did and follows the tree.
+SCOPE_UNIT="trusta-ast-backend-$$"
+if [[ "$EUID" -eq 0 ]]; then
+	SCOPE_ARGS=(--scope)
+else
+	SCOPE_ARGS=(--user --scope)
+fi
+if command -v systemd-run >/dev/null 2>&1 &&
+	systemd-run "${SCOPE_ARGS[@]}" --quiet --collect --unit="$SCOPE_UNIT-probe" -- true >/dev/null 2>&1; then
+	exec systemd-run "${SCOPE_ARGS[@]}" --quiet --collect --unit="$SCOPE_UNIT" -- "${SERVICE_CMD[@]}"
+fi
+echo "[run_service] systemd-run cannot create a scope here; starting without one" >&2
+exec "${SERVICE_CMD[@]}"

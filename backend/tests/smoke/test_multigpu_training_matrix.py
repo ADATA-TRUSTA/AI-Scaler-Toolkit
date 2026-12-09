@@ -1,10 +1,10 @@
 """
-Real `deepspeed --num_gpus 2` training runs, a few steps each.
+Real two-rank deepspeed training runs, a few steps each.
 
 Why this file exists. `num_gpus > 1` takes a completely different route from
-`num_gpus == 1`: the single-GPU path trains in-process (and pins
-CUDA_VISIBLE_DEVICES to "0"), while the multi-GPU path shells out to
-`deepspeed --num_gpus N service/training/training_script.py` and talks to rank 0
+`num_gpus == 1`: the single-GPU path trains in-process (on one card of
+CUDA_VISIBLE_DEVICES), while the multi-GPU path shells out to
+`deepspeed --include localhost:<cards> service/training/training_script.py` and talks to rank 0
 over a stdout status channel. Every existing multi-GPU test mocks that launcher
 -- test_multigpu_lifecycle.py fakes the process tree, test_entrypoint_parity.py
 and test_multigpu_status_reporting.py patch it out -- so nothing in the suite
@@ -40,6 +40,7 @@ Run just this file:
 import json
 import logging
 import os
+import re
 import sys
 import uuid
 from multiprocessing import Queue
@@ -222,6 +223,8 @@ def test_multigpu_training_runs(case, tmp_path, caplog, measure_memory):
             session_id,
             status_q,
             None,  # no Redis: the stdout channel is the one under test
+            # As the worker does: the cards this process may use bound the launch.
+            inherited_devices=os.environ.get("CUDA_VISIBLE_DEVICES"),
         )
 
     # The launcher logs the exact argv it ran. A case that fell back to a single
@@ -230,7 +233,8 @@ def test_multigpu_training_runs(case, tmp_path, caplog, measure_memory):
         r.getMessage() for r in caplog.records if "Launching multi-GPU training" in r.getMessage()
     ]
     assert launches, "the multi-GPU launcher never ran: this case took the in-process path"
-    assert f"--num_gpus={MULTI_GPU_MIN_COUNT}" in launches[0], (
+    include = re.search(r"--include localhost:(\S+)", launches[0])
+    assert include and len(include.group(1).split(",")) == MULTI_GPU_MIN_COUNT, (
         f"launched with the wrong world size: {launches[0]}"
     )
 

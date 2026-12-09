@@ -11,7 +11,11 @@ Xe iGPU (0x7D67) with driver 32.0.101.6129:
                                         raises "could not make an engine with allocator"
 
 An older driver has also been seen to hang kernel compilation instead of raising, so
-callers must run this under a timeout (setup_env.ps1 / setup_env.sh both do).
+callers must run this under a timeout (setup_env.ps1 / setup_env.sh both do). The first
+run is slow without anything being wrong: the kernels are compiled for the card and
+cached, 282 s measured on an Intel iGPU with a cold cache. It says so as it goes, and
+prints the driver and runtime versions before the slow part rather than only on failure,
+so a run that is killed by its timeout still leaves them in the log.
 
 Exit codes: 0 = usable, 1 = not usable (reason on stderr).
 """
@@ -134,6 +138,11 @@ def _check_device(torch: ModuleType, index: int) -> None:
     (a @ b).sum().item()
     torch.xpu.synchronize(index)
     print(f"[xpu_smoke] {device} GEMM ok")
+    print(
+        f"[xpu_smoke] {device} training step: the first run compiles its kernels, "
+        "which takes several minutes on a cold cache",
+        flush=True,
+    )
 
     # 2. A real training step: forward + backward + optimizer, the path fine-tuning uses.
     model = torch.nn.Linear(256, 256).to(device)
@@ -172,6 +181,7 @@ def main() -> int:
     # so proving device 0 says nothing about the one the service is configured to use.
     names = ", ".join(f"xpu:{i} {torch.xpu.get_device_name(i)}" for i in range(count))
     print(f"[xpu_smoke] torch {torch.__version__} on {count} device(s): {names}")
+    print(_version_pair_note(), flush=True)
 
     for index in range(count):
         try:

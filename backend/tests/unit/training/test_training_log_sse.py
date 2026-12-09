@@ -419,6 +419,58 @@ async def test_stream_tails_events_appended_after_connect(log_root, anyio_backen
 
 
 @pytest.mark.anyio
+async def test_stream_delivers_what_the_worker_writes_after_the_terminal_event(
+    log_root, anyio_backend, fast_poll
+):
+    """The memory usage summary is written in the worker's `finally`, after the terminal
+    event. The stream used to leave at the terminal event, so a client watching the
+    stream never got it (F-0098); it now stays until the log is closed."""
+    w = make_writer("summary-job")
+    w.stage(Phase.COMPLETED)  # seq 1, terminal
+    state = {"after": False}
+
+    def _worker_finishes(chunk, chunks):
+        if not state["after"]:
+            state["after"] = True
+            w.info("memory usage summary", {"gpu_peak_mib": 1234})  # seq 2
+            w.close()
+
+    chunks = await _drive_stream("summary-job", on_chunk=_worker_finishes)
+
+    records = parse_sse_records("".join(chunks).split("\n"))
+    assert [r["id"] for r in records] == ["1", "2"]
+    assert records[1]["data"]["msg"] == "memory usage summary"
+    assert records[1]["data"]["data"]["gpu_peak_mib"] == 1234
+
+
+@pytest.mark.anyio
+async def test_stream_gives_up_waiting_on_a_worker_that_never_closes_its_log(
+    log_root, anyio_backend, fast_poll, monkeypatch
+):
+    """A worker that was killed never closes the log; the stream must still end."""
+    monkeypatch.setattr(app_module, "TRAINING_LOG_DRAIN_SECONDS", 0.3)
+    w = make_writer("dead-worker-job")
+    w.stage(Phase.COMPLETED)  # terminal, and no close() follows
+
+    chunks = await _drive_stream("dead-worker-job", timeout=5)
+
+    assert [r["id"] for r in parse_sse_records("".join(chunks).split("\n"))] == ["1"]
+
+
+def test_close_marks_the_log_closed_in_meta(log_root):
+    w = make_writer("marker-job")
+    w.stage(Phase.COMPLETED)
+    assert "log_closed_at" not in job_logger.read_meta("marker-job")
+
+    w.close()
+    w.close()  # idempotent
+
+    meta = job_logger.read_meta("marker-job")
+    assert meta["log_closed_at"] > 0
+    assert meta["job_id"] == "marker-job"
+
+
+@pytest.mark.anyio
 async def test_stream_emits_keepalive_while_idle(log_root, anyio_backend, fast_poll):
     """An open stream with no new events must emit a ``: keepalive`` comment so
     proxies don't drop the idle connection (one every 15 idle poll ticks)."""

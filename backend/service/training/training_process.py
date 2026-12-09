@@ -15,6 +15,8 @@ NOTE: This is an initial skeleton; details are wired from `training_manager.py`.
 from __future__ import annotations
 
 import os
+import re
+import sys
 
 os.environ["WORLD_SIZE"] = "1"
 os.environ["RANK"] = "0"
@@ -789,9 +791,15 @@ def _run_deepspeed_subprocess(
     status_q: Queue,
     redis_client: Redis | None,
     writer: JobLogWriter | None = None,
+    inherited_devices: str | None = None,
+    planned_env: dict[str, str] | None = None,
 ) -> None:
     """
-    Launch `deepspeed --num_gpus N training_script.py` with a hybrid status channel.
+    Launch `deepspeed --include localhost:<cards> training_script.py` with a hybrid status channel.
+
+    The cards come from ``_deepspeed_devices``: /training/start's plan (``planned_env``), else
+    the first ``num_gpus`` of the CUDA_VISIBLE_DEVICES the service was started with
+    (``inherited_devices``), which the worker itself has already narrowed to one card.
 
     Hybrid IPC design
     -----------------
@@ -821,29 +829,47 @@ def _run_deepspeed_subprocess(
     from pathlib import Path
 
     num_gpus = getattr(training_config, "num_gpus", 1)
+    device_ids, device_env = _deepspeed_devices(num_gpus, inherited_devices, planned_env)
     script_path = str(Path(__file__).resolve().parent / "training_script.py")
+
+    from .core.rank_gpu_memory import remove_rank_files
 
     proc = None
     fd, cfg_path = tempfile.mkstemp(suffix=".json", prefix="ds_train_cfg_", text=True)
+    # Ranks other than 0 report their GPU memory here; rank 0 cannot attribute it inside a
+    # container (F-0153, see rank_gpu_memory).
+    rank_gpu_mem_dir = Path(tempfile.mkdtemp(prefix="ds_rank_gpu_mem_"))
     try:
         with os.fdopen(fd, "w") as f:
             _json.dump(training_config.model_dump(), f)
 
         cmd = [
-            "deepspeed",
-            f"--num_gpus={num_gpus}",
+            # The `deepspeed` console script is only `runner.main()`. Run it from this
+            # interpreter: a service started as .venv/bin/python -m service.app has no venv
+            # on PATH, and the bare name failed with ENOENT.
+            sys.executable,
+            "-m",
+            "deepspeed.launcher.runner",
+            # --include rather than --num_gpus: with --num_gpus deepspeed ignores
+            # CUDA_VISIBLE_DEVICES and takes cards 0..N-1 of the whole host.
+            "--include",
+            f"localhost:{','.join(device_ids)}",
             script_path,
             "--config",
             cfg_path,
             "--session-id",
             session_id,
+            "--rank-gpu-mem-dir",
+            str(rank_gpu_mem_dir),
         ]
         if ds_config_path:
             cmd += ["--ds-config", ds_config_path]
 
         logger.info(f"[TrainingWorker] Launching multi-GPU training: {' '.join(cmd)}")
 
-        # Strip single-GPU restrictions so deepspeed can see all GPUs.
+        # Strip the worker's single-GPU restriction: deepspeed numbers --include against every
+        # card of the host and sets each rank's CUDA_VISIBLE_DEVICES itself. The service's
+        # own limit is already applied in device_ids.
         env = os.environ.copy()
         for _k in (
             "CUDA_VISIBLE_DEVICES",
@@ -854,6 +880,7 @@ def _run_deepspeed_subprocess(
             "MASTER_PORT",
         ):
             env.pop(_k, None)
+        env.update(device_env)
 
         proc = subprocess.Popen(
             cmd,
@@ -1018,6 +1045,83 @@ def _run_deepspeed_subprocess(
         except Exception:
             pass
         _terminate_deepspeed_tree(proc)
+        # After the tree is gone, so no rank writes into it again.
+        remove_rank_files(rank_gpu_mem_dir)
+
+
+def _deepspeed_devices(
+    num_gpus: int, inherited: str | None, planned_env: dict[str, str] | None
+) -> tuple[list[str], dict[str, str]]:
+    """
+    The cards a multi-GPU run launches on (``deepspeed --include``), and the env that numbers them.
+
+    /training/start plans them (``planned_env``: NVML numbers with CUDA_DEVICE_ORDER=PCI_BUS_ID).
+    A worker driven without that plan still honours the CUDA_VISIBLE_DEVICES the service was
+    started with: deepspeed ignores the variable once it is given --num_gpus, so a service
+    confined to GPU1 used to train on every card. A UUID entry cannot go into --include, and
+    fewer visible cards than ``num_gpus`` is an error rather than a smaller run.
+    """
+    if planned_env is not None:
+        ids = [t for t in planned_env.get("CUDA_VISIBLE_DEVICES", "").split(",") if t]
+        extra = {k: v for k, v in planned_env.items() if k != "CUDA_VISIBLE_DEVICES"}
+    else:
+        extra = {}
+        if inherited is None:
+            ids = [str(i) for i in range(num_gpus)]
+        else:
+            ids = []
+            for raw in inherited.split(","):
+                token = raw.strip()
+                if not token:
+                    continue
+                if not re.fullmatch(r"-?\d+", token):
+                    raise ValueError(
+                        f"Multi-GPU training cannot use CUDA_VISIBLE_DEVICES={inherited!r}: "
+                        f"{token!r} is not a GPU number deepspeed --include takes."
+                    )
+                if int(token) < 0:  # CUDA stops at the first invalid entry
+                    break
+                ids.append(token)
+            ids = ids[:num_gpus]
+    if len(ids) != num_gpus:
+        raise ValueError(
+            f"num_gpus {num_gpus} asks for more GPUs than this service can use: "
+            f"{len(ids)} visible (CUDA_VISIBLE_DEVICES={inherited!r})."
+        )
+    return ids, extra
+
+
+def _single_gpu_visible_devices(inherited: str | None) -> str:
+    """
+    Pick the one device a single-GPU training worker may use.
+
+    An inherited ``CUDA_VISIBLE_DEVICES`` restriction (e.g. the service was
+    confined to GPU 1) is honoured by taking its first entry; with no
+    restriction the worker uses device 0. Hard-coding "0" ignored the
+    restriction and trained on a physical GPU the service was told to avoid.
+    """
+    if inherited is not None:
+        first = inherited.split(",")[0].strip()
+        if first:
+            return first
+    return "0"
+
+
+def _apply_single_gpu_env(planned_env: dict[str, str], cuda_initialized: bool) -> None:
+    """
+    Point a single-GPU run at the card /training/start chose, before torch opens a device.
+
+    The variables are read once, when CUDA (or Level Zero) starts in this process; set later,
+    they would be ignored and the run would land on the worker's default card.
+    """
+    if all(os.environ.get(k) == v for k, v in planned_env.items()):
+        return  # already the worker's setting (a service confined to the selected card)
+    if cuda_initialized:
+        raise RuntimeError(
+            "The training worker already opened a GPU, so it cannot switch to the selected "
+            f"card ({planned_env}). Retry the request: a new worker is started for it."
+        )
+    os.environ.update(planned_env)
 
 
 def _training_worker_process(
@@ -1058,7 +1162,11 @@ def _training_worker_process(
     import torch
 
     from .core.model_saver import save_training_results
-    from .core.pipeline import build_training_components
+
+    # Not .core.pipeline here: it imports peft, which imports bitsandbytes, which opens CUDA
+    # at import. CUDA reads CUDA_VISIBLE_DEVICES once, so importing it before the start
+    # command set the card left the worker on every card (found on ci-cuda: a gpu_indexes [1]
+    # run refused to start, and a plain run held a context on both GPUs).
 
     def _sigterm_unwinds(signum: int, _frame: object) -> None:
         logger.info(f"[TrainingWorker] Received signal {signum}; unwinding cleanup handlers")
@@ -1077,7 +1185,9 @@ def _training_worker_process(
     # when using generic TrainingArguments without deepspeed distributed setup or when PEFT
     # fails to handle multiple visible devices correctly.
     # We set this inside the worker process so it doesn't affect the main process or inference workers.
-    os.environ["CUDA_VISIBLE_DEVICES"] = "0"
+    # The service's own value is kept for a multi-GPU run, which launches on several cards.
+    inherited_devices = os.environ.get("CUDA_VISIBLE_DEVICES")
+    os.environ["CUDA_VISIBLE_DEVICES"] = _single_gpu_visible_devices(inherited_devices)
 
     # Skip DeepSpeed's CUDA version mismatch check.
     # torch 2.13.0+cu130 bundles CUDA 13.0 internally, but the system-level nvcc may report
@@ -1132,6 +1242,13 @@ def _training_worker_process(
                     worker_session_id = cast(str, cmd.get("session_id"))
                     cfg_dict = cmd.get("config", {})
                     training_config = TrainingConfig(**cfg_dict)
+                    # The cards /training/start chose (gpu_indexes, or num_gpus > 1).
+                    gpu_plan = cmd.get("gpu") or {}
+                    planned_env = gpu_plan.get("env")
+                    if planned_env and training_config.num_gpus == 1:
+                        _apply_single_gpu_env(planned_env, torch.cuda.is_initialized())
+                    # Only now: see the note at the top of this function.
+                    from .core.pipeline import build_training_components
 
                     # Init Redis in worker for passive logging (no API required).
                     # None means none was configured, which is ordinary here: every
@@ -1245,6 +1362,8 @@ def _training_worker_process(
                             status_q=status_q,
                             redis_client=redis_client,
                             writer=writer,
+                            inherited_devices=inherited_devices,
+                            planned_env=planned_env,
                         )
 
                         # Subprocess finished — training + saving complete.
@@ -1850,9 +1969,13 @@ class TrainingProcessManager:
                 proc.kill()
                 proc.join(timeout=1)
 
-    def start_training(self, config: TrainingConfig) -> dict[str, Any]:
+    def start_training(
+        self, config: TrainingConfig, gpu: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
         """
         Start a new training job in the worker process.
+
+        ``gpu`` is /training/start's ``TrainingGpuPlan.for_worker()``: the cards to train on.
         """
         if self.current_status in {"running", "initializing"}:
             raise RuntimeError("Training already in progress")
@@ -1899,6 +2022,7 @@ class TrainingProcessManager:
                 "command": "start",
                 "config": config.model_dump(),
                 "session_id": self.current_session_id,
+                "gpu": gpu,
             }
         )
         self.current_status = "starting"

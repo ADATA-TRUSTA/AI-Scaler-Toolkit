@@ -141,6 +141,9 @@ class GgufModelInfo:
     recurrent_layers: list[bool] = field(default_factory=list)
     n_embd_r: int = 0
     n_embd_s: int = 0
+    # Per-layer width of a K-only sparse-attention indexer cache, allocated per context cell
+    # in the -ctk type on top of the layer's KV cache. 0 on layers without one.
+    indexer_k_rows: list[int] = field(default_factory=list)
 
     @property
     def total_bytes(self) -> int:
@@ -196,6 +199,10 @@ class GgufModelInfo:
             )
         return self.key_length, self.value_length
 
+    def indexer_k_rows_at(self, il: int) -> int:
+        """Width of layer ``il``'s indexer key cache row, 0 when it has none."""
+        return self.indexer_k_rows[il] if il < len(self.indexer_k_rows) else 0
+
     def has_kv(self, il: int) -> bool:
         """Whether layer ``il`` allocates its own KV cache (llama_hparams::has_kv)."""
         if self.is_recurrent_layer(il):
@@ -242,6 +249,12 @@ def classify_tensor(name: str, n_block: int) -> tuple[int, str]:
     if match is None:
         if name.startswith("token_embd"):
             return INPUT_SLOT, "input"
+        # The per-layer embedding table (Gemma 3n, Qwen4's n-gram PLE) is an input-layer tensor
+        # in llama.cpp, so it stays on the host like token_embd. In Qwen4-35B-A3B Q4_K_M it is
+        # 10987 of 31363 MiB; counted as output it put all of that on the GPU. Its own
+        # role keeps it out of the tied-output copy, which duplicates token_embd only.
+        if name.startswith("per_layer_token_embd"):
+            return INPUT_SLOT, "input_ple"
         return n_block, "output"
 
     slot = int(match.group(1))
@@ -385,9 +398,13 @@ def _build_recurrent_layers(
     """
     Mark which layers use linear attention instead of a KV cache.
 
-    The hybrid Qwen families interleave them on a fixed period; anything else that carries
-    recurrent tensors (Mamba, RWKV) is recurrent throughout.
+    A GGUF that lists them (``attention.recurrent_layers``, written for qwen4exp) is taken at
+    its word. The hybrid Qwen families interleave them on a fixed period; anything else that
+    carries recurrent tensors (Mamba, RWKV) is recurrent throughout.
     """
+    explicit = hp("attention.recurrent_layers")
+    if isinstance(explicit, (list, tuple)) and len(explicit) == n_block:
+        return [bool(v) for v in explicit]
     if arch in _HYBRID_INTERVAL_ARCHS:
         interval = int(
             hp("full_attention_interval", _DEFAULT_FULL_ATTENTION_INTERVAL)
@@ -397,6 +414,23 @@ def _build_recurrent_layers(
     if has_recurrent_tensors:
         return [True] * n_block
     return [False] * n_block
+
+
+def _build_indexer_k_rows(arch: str, hp: Any, n_block: int) -> list[int]:  # noqa: ANN401
+    """
+    Per-layer row width of the qwen4exp QSA indexer cache (llama_memory_hybrid_idx).
+
+    Layers with a non-zero ``attention.compress_ratios`` entry own an indexer that caches the
+    raw and the pooled key side by side, so 2 x ``attention.indexer.key_length`` values per
+    cell, K only. Measured on Qwen4-35B-A3B at -c 32768: 160 MiB over 10 layers, which is
+    32768 x 10 x 256 x 2 bytes. Other DSA families lay the row out differently and are left
+    at 0 until someone measures them.
+    """
+    if arch != "qwen4exp":
+        return [0] * n_block
+    key_length = int(hp("attention.indexer.key_length", 0) or 0)
+    ratios = _as_int_list(hp("attention.compress_ratios"), n_block) or [0] * n_block
+    return [2 * key_length if r > 0 else 0 for r in ratios]
 
 
 def _recurrent_state_dims(hp: Any) -> tuple[int, int]:  # noqa: ANN401 - metadata accessor
@@ -543,6 +577,7 @@ def read_gguf_model_info(path: str) -> GgufModelInfo:
         )
 
     info = GgufModelInfo(
+        indexer_k_rows=_build_indexer_k_rows(arch, hp, n_block),
         path=os.path.abspath(path),
         arch=arch,
         n_block=n_block,

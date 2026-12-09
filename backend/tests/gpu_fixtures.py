@@ -6,8 +6,8 @@ import ...`), which works from any tests subfolder because conftest.py puts the
 tests directory on sys.path.
 
 Why not `torch.cuda.device_count()` alone: that reports what this *process* can
-see, and CUDA_VISIBLE_DEVICES changes it. `training_process.py` pins the
-single-GPU worker to "0", so a test that inherits such an environment would
+see, and CUDA_VISIBLE_DEVICES changes it. `training_process.py` narrows the
+single-GPU worker to one card, so a test that inherits such an environment would
 conclude the host has one card. Worse, torch caches the count after CUDA
 initialises, so a later env change does not move it. `nvidia-smi -L` asks the
 driver about physical devices and is unaffected by both.

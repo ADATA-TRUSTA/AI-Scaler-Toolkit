@@ -103,7 +103,7 @@ source "$HOME/.local/bin/env"
 
 ### Optional requirements (both platforms)
 
-- NVIDIA GPU: requires matching drivers and CUDA runtime
+- NVIDIA GPU: requires matching drivers and CUDA runtime. The vLLM engine needs a driver that supports CUDA 13.2 or newer (R595+): its prebuilt kernels are built with CUDA 13.2, and on an older driver (for example 580.x, CUDA 13.0) the model loads but the first request fails with `cudaErrorUnsupportedPtxVersion`, reported as `driver_too_old`. transformers, llama.cpp, and Strata run on CUDA 13.0 drivers
 - Intel XPU / iGPU (Linux **and** Windows): requires a recent enough Intel graphics driver. Fine-tuning runs on one Intel GPU without DeepSpeed; `use_deepspeed` and multi-GPU training (`num_gpus` > 1, launched through DeepSpeed) are refused with a 501 on the XPU build
 - Frontend build: requires [bun](https://bun.sh) (the frontend pins it via `packageManager`)
 - Private Hugging Face models: requires `HF_TOKEN`
@@ -119,7 +119,7 @@ source "$HOME/.local/bin/env"
 > kernel compilation. `setup_env` therefore runs `scripts/xpu_smoke.py` after the sync — a real
 > GEMM plus one training step, under a timeout — so a mismatch is caught at setup time instead of
 > during your first inference or fine-tune. Bypass it with `-SkipXpuCheck` /
-> `TRUSTA_SKIP_XPU_CHECK=1`, or raise the 300s kill timeout with `-XpuCheckTimeoutSec` /
+> `TRUSTA_SKIP_XPU_CHECK=1`, or raise the 900s kill timeout with `-XpuCheckTimeoutSec` /
 > `TRUSTA_XPU_CHECK_TIMEOUT`.
 >
 > **Minimum driver — the thing to compare differs per platform.** torch 2.14.0+xpu bundles
@@ -493,7 +493,7 @@ pre-commit install
 
 `setup_env` sets the llama tooling up **by default**, installing two things. Where the binary comes from differs by platform: **Windows needs no toolchain**, **Linux builds from source** and so needs `build-essential`, `cmake` and the CUDA Toolkit.
 
-- **Inference / quantization**: `llama-server`, `llama-quantize` and `llama-fit-params` in `service/utils/llama-bin`. The llama build is **decoupled** from the torch accelerator and selected by `-LlamaBackend` (Windows) / `TRUSTA_LLAMA_BACKEND` (Linux): `auto` (default) = CUDA when an NVIDIA card is present, otherwise Vulkan; `vulkan` forces the generic build that "sees every Intel/AMD/NVIDIA card"; `cpu` builds without any GPU backend. There is no probing — the asset (Windows) or the CMake flag (Linux) is chosen outright, so the backend you asked for is the backend you get. Whatever is installed is then checked by `scripts/llama_backend.py` before it is recorded in `.env`; a failure prints four options and stops, and `-AllowLlamaFallback` / `TRUSTA_LLAMA_ALLOW_FALLBACK=1` lets an unattended run accept a degraded binary instead. The version is pinned to `b11960` (the build named by `nightly-tag.txt` in llama.cpp's v0.8.0 release; the versioned tag itself ships no binaries, so the b-tag is what can be pinned), overridable with `TRUSTA_LLAMA_VERSION` (Linux) or `-LlamaVersion` (Windows). Install location: `service/utils/llama-bin`; override it with `LLAMA_SERVER_BINARY` in `.env`.
+- **Inference / quantization**: `llama-server`, `llama-quantize` and `llama-fit-params` in `service/utils/llama-bin`. The llama build is selected by `-LlamaBackend` (Windows) / `TRUSTA_LLAMA_BACKEND` (Linux): `auto` (default) follows the torch accelerator, the CUDA build for `cuda` and the Vulkan build for `xpu`, because every engine uses only the cards of the environment the backend is deployed with; `cuda` or `vulkan` forces that build; `cpu` builds without any GPU backend. A re-run for the other accelerator replaces our own llama install of the other backend (one whose `--list-devices` reports CUDA or Vulkan). There is no probing — the asset (Windows) or the CMake flag (Linux) is chosen outright, so the backend you asked for is the backend you get. Whatever is installed is then checked by `scripts/llama_backend.py` before it is recorded in `.env`; a failure prints four options and stops, and `-AllowLlamaFallback` / `TRUSTA_LLAMA_ALLOW_FALLBACK=1` lets an unattended run accept a degraded binary instead. The version is pinned to `b11960` (the build named by `nightly-tag.txt` in llama.cpp's v0.8.0 release; the versioned tag itself ships no binaries, so the b-tag is what can be pinned), overridable with `TRUSTA_LLAMA_VERSION` (Linux) or `-LlamaVersion` (Windows). Install location: `service/utils/llama-bin`; override it with `LLAMA_SERVER_BINARY` in `.env`.
 - **GGUF conversion**: a sparse checkout pulls only `convert_hf_to_gguf.py` / `convert_lora_to_gguf.py` / `conversion/` / `gguf-py` into `service/utils/llama.cpp` (~1.8MB of scripts, ~2.7MB on disk with the shallow git metadata; pure Python, no build step — the C++ sources are not fetched).
 
 Each part is installed **only when missing**, so re-running `setup_env` is cheap and
@@ -879,10 +879,10 @@ Set-ExecutionPolicy -ExecutionPolicy RemoteSigned -Scope CurrentUser
 
 ### Q3. `uv sync --extra cuda` fails on Windows
 
-The `cuda` extra pulls prebuilt `+cu130` wheels from the PyTorch CUDA index, so
+The `cuda` extra pulls prebuilt `+cu132` wheels from the PyTorch CUDA index, so
 a local CUDA **Toolkit** is not involved — check network access to
 `download.pytorch.org` and that the NVIDIA **driver** is recent enough for
-CUDA 13.
+CUDA 13 (CUDA 13.2, R595+, for the vLLM engine).
 
 Without an NVIDIA GPU, use the Intel extra rather than dropping the extra
 entirely:

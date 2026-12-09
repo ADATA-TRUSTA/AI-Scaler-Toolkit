@@ -11,7 +11,7 @@
 #   TRUSTA_SETUP_VLLM=1 ./setup_env.sh      # install vLLM even where auto would not
 #   TRUSTA_INSTALL_LLAMA=0 ./setup_env.sh   # skip llama entirely
 #   TRUSTA_INSTALL_LLAMA=1 ./setup_env.sh   # force reinstall even if already present
-#   TRUSTA_LLAMA_BACKEND=vulkan ./setup_env.sh  # force the generic Vulkan build (sees every Intel/AMD/NVIDIA card)
+#   TRUSTA_LLAMA_BACKEND=vulkan ./setup_env.sh  # force the generic Vulkan build (auto picks it for TRUSTA_ACCEL=xpu)
 #   TRUSTA_LLAMA_BACKEND=cpu ./setup_env.sh     # CPU-only build
 #   TRUSTA_APT_INSTALL=1 ./setup_env.sh         # let setup_env apt-install missing build deps
 #   TRUSTA_APT_INSTALL=0 ./setup_env.sh         # never apt-install, even as root
@@ -63,8 +63,9 @@ LLAMA_CPP_URL="https://github.com/ggml-org/llama.cpp"
 #
 #   curl -sL https://github.com/ggml-org/llama.cpp/releases/download/<version>/nightly-tag.txt
 #
-# b11960 is v0.8.0 (2026-10-28).
-LLAMA_VERSION_DEFAULT="b11960"
+# b12977 is v1.1.1 (2026-12-04), the first release that runs Qwen4-35B-A3B: #33626 adds its
+# pre-tokenizer, and older builds refuse the GGUF ("unknown pre-tokenizer type: 'qwen4'").
+LLAMA_VERSION_DEFAULT="b12977"
 LLAMA_VERSION="${TRUSTA_LLAMA_VERSION:-$LLAMA_VERSION_DEFAULT}"
 # The sources are a tarball of the tag, not a clone.
 #
@@ -226,12 +227,15 @@ unsupported_gpu_note() {
     fi
 }
 
-# llama inference backend (decoupled from the torch accel): auto = cuda when NVIDIA is present, else vulkan
+# llama inference backend: auto follows the torch accel, cuda for cuda and vulkan for xpu.
+# It used to follow nvidia-smi alone, so an XPU install on a machine that also has an RTX got a
+# CUDA llama-server: one that lists no Intel card, while every engine takes only the cards of
+# the environment the backend is deployed with (gpu_selection.py). An explicit value still wins.
 resolve_llama_backend() {
     local backend="${TRUSTA_LLAMA_BACKEND:-auto}"
     case "$backend" in
         auto|AUTO|"")
-            if nvidia-smi &>/dev/null 2>&1; then echo "cuda"; else echo "vulkan"; fi
+            if [[ "$ACCEL" == "xpu" ]]; then echo "vulkan"; else echo "cuda"; fi
             ;;
         cuda|vulkan|cpu)
             echo "$backend"
@@ -268,16 +272,19 @@ resolve_setup_vllm() {
     esac
 }
 
-# The XPU check is killed after this long. Validated here rather than handed straight to
+# The XPU check is killed after this long, 900 s by default: the first run on an Intel GPU
+# compiles its kernels (282 s measured on an Intel iGPU with a cold cache, more when the machine
+# is busy), and the 300 s this used to be failed a working driver. Validated here rather than
+# handed straight to
 # `timeout`, which would otherwise fail with exit 125 and be reported as a failed XPU check.
 resolve_xpu_check_timeout() {
-    local raw="${TRUSTA_XPU_CHECK_TIMEOUT:-300}"
+    local raw="${TRUSTA_XPU_CHECK_TIMEOUT:-900}"
     if [[ "$raw" =~ ^[0-9]+$ ]] && ((raw > 0)); then
         echo "$raw"
         return 0
     fi
     echo "[setup_env] WARNING: ignoring invalid TRUSTA_XPU_CHECK_TIMEOUT='$raw' (want a positive integer)" >&2
-    echo "300"
+    echo "900"
 }
 
 # uv is the one thing this script cannot build for itself, and until now it simply
@@ -806,6 +813,18 @@ build_llama_from_source() {
     return 0
 }
 
+# The compute backend a llama binary reports ("cuda", "vulkan", "cpu", ...), from the same probe
+# verify_llama_binary runs; empty when it cannot run yet.
+llama_compute_backend() {
+    local probe="$PROJECT_ROOT/scripts/llama_backend.py"
+    local python="$PROJECT_ROOT/.venv/bin/python"
+    [[ -n "${UV_PROJECT_ENVIRONMENT:-}" ]] && python="$UV_PROJECT_ENVIRONMENT/bin/python"
+    [[ -f "$probe" && -x "$python" ]] || return 0
+    { "$python" -u "$probe" "$1" --json 2>/dev/null || true; } |
+        "$python" -c 'import json, sys; print(json.load(sys.stdin).get("compute") or "")' \
+            2>/dev/null || true
+}
+
 # Verify what was installed instead of trusting it: scripts/llama_backend.py explains why
 # "is it CUDA?" is not a sufficient question on its own.
 verify_llama_binary() {
@@ -1105,6 +1124,20 @@ if [[ "$ACCEL" == "cuda" ]]; then
 
         echo "[setup_env] uv sync ${SYNC_EXTRAS[*]} (building causal-conv1d)"
         sync_env
+
+        # uv keys its build cache on causal-conv1d's own version, not on the torch it was
+        # compiled against. When an upgrade moves torch but not causal-conv1d (torch 2.13 ->
+        # 2.15 kept 1.6.2.post1), the sync above reinstalls the old build from the cache and
+        # it fails on import with "undefined symbol". Importing it loads the CUDA extension,
+        # so a stale build shows up here; drop it from the cache and compile it again.
+        if [[ "${TRUSTA_SKIP_SYNC:-0}" != "1" ]] &&
+            ! "$(venv_dir)/bin/python" -c 'import causal_conv1d' 2>/dev/null; then
+            echo "[setup_env] causal-conv1d does not import (a cached build for another torch?); rebuilding it"
+            uv cache clean causal-conv1d
+            sync_env --reinstall-package causal-conv1d
+            "$(venv_dir)/bin/python" -c 'import causal_conv1d' ||
+                die "causal-conv1d still does not import after a rebuild; see the error above"
+        fi
     fi
 else
     echo "[setup_env] uv sync ${SYNC_EXTRAS[*]}"
@@ -1168,7 +1201,7 @@ if [[ "$ACCEL" == "xpu" ]]; then
             xpu_runtime_hint
         fi
         if [[ $xpu_check_rc -eq 137 ]]; then
-            die "the XPU check did not finish within ${XPU_CHECK_TIMEOUT}s: kernel compilation is hanging, which an outdated Intel GPU driver causes. Update the driver, then re-run (or set TRUSTA_SKIP_XPU_CHECK=1 to bypass)."
+            die "the XPU check did not finish within ${XPU_CHECK_TIMEOUT}s. The first run on an Intel GPU compiles its kernels, which takes several minutes on a cold cache (about 5 on an Intel iGPU, longer while the machine is busy), so a slow or busy machine can run out of time with nothing wrong. Run setup again with a longer limit (TRUSTA_XPU_CHECK_TIMEOUT=1800); the cache it builds makes later runs quick. If it stops here again, the compute runtime and this torch build do not match: the runtime versions printed above say what is installed. Update it, or set TRUSTA_SKIP_XPU_CHECK=1 to bypass."
         elif [[ $xpu_check_rc -ne 0 ]]; then
             die "the XPU check failed (exit $xpu_check_rc); see the message above. Set TRUSTA_SKIP_XPU_CHECK=1 to bypass."
         fi
@@ -1280,6 +1313,21 @@ else
             else
                 echo "[setup_env] WARNING: could not build $LLAMA_VERSION; keeping $was at $existing_llama" >&2
                 llama_bin_status="already present ($was; could not build $LLAMA_VERSION)"
+            fi
+        elif in_llama_bin_dir "$existing_llama" && [[ "$LLAMA_BACKEND" == "cuda" || "$LLAMA_BACKEND" == "vulkan" ]] &&
+            existing_backend="$(llama_compute_backend "$existing_llama")" &&
+            [[ "$existing_backend" == "cuda" || "$existing_backend" == "vulkan" ]] &&
+            [[ "$existing_backend" != "$LLAMA_BACKEND" ]]; then
+            # Our own build of the other backend: this machine was set up for the other
+            # accelerator before. Left alone, verification below would refuse it and stop the run.
+            # Only a GPU build that answered is judged; one that found no device reports "cpu" and
+            # says nothing about what it was built for.
+            echo "[setup_env] llama in $LLAMA_BIN_DIR is the $existing_backend build; TRUSTA_ACCEL=$ACCEL wants $LLAMA_BACKEND, building it"
+            if build_llama_from_source; then
+                llama_bin_status="built $LLAMA_VERSION ($LLAMA_BACKEND), replacing the $existing_backend build"
+            else
+                echo "[setup_env] WARNING: could not build the $LLAMA_BACKEND llama; keeping the $existing_backend build" >&2
+                llama_bin_status="already present ($existing_backend; could not build $LLAMA_BACKEND)"
             fi
         elif ((${#missing_tools[@]} == 0)); then
             echo "[setup_env] llama binary already present at $existing_llama — leaving it alone (TRUSTA_INSTALL_LLAMA=1 to reinstall)"
