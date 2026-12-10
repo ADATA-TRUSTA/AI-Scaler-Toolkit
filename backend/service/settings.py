@@ -7,7 +7,9 @@ import logging
 import os
 import secrets
 import shutil
+import sys
 import time
+from collections.abc import MutableMapping
 from logging.handlers import TimedRotatingFileHandler
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -667,6 +669,24 @@ TIKTOKEN_CACHE_DIR: str = _get_env_path("TIKTOKEN_RS_CACHE_DIR", _DEFAULT_TIKTOK
 # Apply environment variables (must be set before importing transformers/tiktoken)
 os.environ["HF_HOME"] = HF_HOME
 os.environ["TIKTOKEN_RS_CACHE_DIR"] = TIKTOKEN_CACHE_DIR
+
+
+def _default_hub_kernels(platform: str, environ: MutableMapping[str, str]) -> None:
+    """
+    Keep transformers from kernelizing models with Hub kernels on Windows.
+
+    transformers 5.25 loads every model with ``use_kernels=True`` unless USE_HUB_KERNELS says otherwise,
+    and the Hub's layers (kernels-community/liger-kernels, the torch-cuda variant) import Triton. There is
+    no Triton on Windows, so a model load ended with "No module named 'triton'" (the release CI's Windows
+    post-test of v0.8.0, transformers 5.16.1 -> 5.25.1, kernels 0.16.1 -> 0.19.1). Without Hub kernels the
+    model runs its own layers, as before. Linux has Triton and keeps the default. A value already in the
+    environment is the person's and stays.
+    """
+    if platform == "win32":
+        environ.setdefault("USE_HUB_KERNELS", "NO")
+
+
+_default_hub_kernels(sys.platform, os.environ)
 
 # Whether model downloads may use Xet, Hugging Face's chunk-deduplicating transfer.
 # Env var: HF_XET_ENABLED
