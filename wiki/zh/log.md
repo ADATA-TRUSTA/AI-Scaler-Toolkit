@@ -5,9 +5,9 @@
 ## 2026-12-11 — README 與設定說明更新到 0.4.0.34
 
 - README（英文與繁體中文）：四種引擎、「比 GPU 還大的模型」一節（Strata、vLLM、llama.cpp、微調的 offload）、選顯示卡與每張卡一份環境。
-- 使用說明、FAQ Q14、安裝說明：Settings → Graphics card，以及同時有 NVIDIA 與 Intel 時用哪一張（Windows 會問，Linux 用 NVIDIA）。
+- 使用說明、FAQ Q14、安裝說明：Settings → Graphics card，以及同時有 NVIDIA 與 Intel 時用哪一張（第一次安裝會問；沒有視窗的安裝用 NVIDIA）。
 - [Strata](engines/strata.md)：0.2.28-sleep.2 的 Intel 套件在 Arc B390 筆電上的情況。
-- wiki 其餘部分仍是照後端 0.3.0 寫的。
+- 整個 wiki（引擎、API、維運、架構、記憶體、訓練、總覽、術語表）已對照後端 0.8.1 檢查並更新，改過的頁面都有新的 `updatedAt`。實測結果沒有重跑。
 
 ## 2026-11-20 — Strata 在 Intel Arc 上，與新的 Strata、vLLM 實測
 

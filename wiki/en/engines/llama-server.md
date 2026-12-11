@@ -1,7 +1,7 @@
 ---
 title: The llama.cpp engine (llama_server)
 summary: Serves GGUF through a managed llama-server; how its command line is built, which flags you may not set, slot cache, mmproj, and measured tuning.
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # The llama.cpp engine (`llama_server`)
@@ -13,18 +13,27 @@ main process straight to it over HTTP.
 
 | Kind | Source | How it is called |
 |---|---|---|
-| Unified `llama` | Official prebuilt release | With the `serve` subcommand |
-| Standalone `llama-server` | Built from source | Arguments directly |
+| Standalone `llama-server` | What setup installs: built from source on Linux, llama.cpp's release zip on Windows | Arguments directly |
+| Unified `llama` | Only when you point `LLAMA_SERVER_BINARY` at one (for example llama.cpp's own install script) | With the `serve` subcommand |
 
 The arguments are the same; the backend tells them apart by file name. `LLAMA_SERVER_BINARY`
 decides which one is used, and the service logs it and where the value came from at startup.
+
+**The pinned build is llama.cpp `b12977`** (release v1.1.1, 2026-12-04), the first release that
+runs Qwen4-35B-A3B; older builds refuse its GGUF (`unknown pre-tokenizer type: 'qwen4'`).
+`TRUSTA_LLAMA_VERSION` (Linux) or `-LlamaVersion` (Windows) overrides it at setup. Which backend is
+built follows the install's accelerator: **CUDA** for `cuda`, **Vulkan** for `xpu`
+(`TRUSTA_LLAMA_BACKEND` / `-LlamaBackend` forces `cuda`, `vulkan` or `cpu`). Every engine uses only
+the GPUs of the accelerator the backend was installed for, so a CUDA build is not asked to drive an
+Intel card on an Intel install.
 
 ## How the command line is built
 
 ```
 [binary] [serve] -m <model> --host --port -np -c -b --alias
+         -lv 4 --api-key <internal key> --cors-origins <this service>
          [-ngl] [-ncmoe] [--device] [--slot-save-path] [--mmproj] [--jinja]
-         --api-key <internal key> --cors-origins <this service>
+         [--no-host --no-repack]
          <llama_server_extra_args>
 ```
 
@@ -37,7 +46,15 @@ your values override the automatic ones.
 | `--device` | `llama_server_device` is not set |
 | `--mmproj` | None was found, or you already wrote one in the extra args |
 | `--jinja` | You already wrote `--jinja` or `--no-jinja` |
+| `--no-host --no-repack` | `n_cpu_moe` is 0, the offload target is not an Intel integrated GPU, or you already wrote them. On an iGPU, experts kept on the CPU would otherwise land in a host buffer that is GPU memory too, so `-ncmoe` saved nothing |
 
+`-lv 4` (verbosity) is always sent: the layer split and per-device buffer sizes that
+`/inference/status` reports are read from log lines llama.cpp only prints at that level.
+
+**`--no-mmap` and `--mlock` are rewritten.** llama.cpp v1.0 replaced them with `--load-mode`, and
+`b12977` refuses the old spellings. For a binary that has `--load-mode`, the backend turns them into
+it (`--no-mmap` is `none`, `--mlock` is `mmap+mlock`, both are `mlock`); an explicit `--load-mode`
+wins. A binary without it gets the old flags unchanged.
 ### Flags you may not set
 
 These flags belong to the service; putting them in `llama_server_extra_args` is refused before
@@ -65,8 +82,19 @@ passed explicitly. Without `--jinja` there is no `reasoning_content`.
 
 ### What `--device` is for
 
-Pinning the offload device. For example, on a machine with both an NVIDIA and an Intel GPU, choose
-`Vulkan1` to use the Intel one; otherwise Vulkan picks the NVIDIA card first.
+Pinning the offload device (`llama_server_device`). For example, on a machine with both an NVIDIA
+and an Intel GPU, choose `Vulkan1` to use the Intel one; otherwise Vulkan picks the NVIDIA card
+first. The ids are the binary's own, listed by `GET /system/llama-devices` (`CUDA0`, `SYCL0`,
+`Vulkan1`); a Vulkan build numbers every adapter in the loader's order, not nvidia-smi's.
+
+- **A device the build does not have is refused** (400), with the list it has.
+- **Left unset on an Intel install** (`TRUSTA_ACCEL=xpu`) where a Vulkan build would pick another
+  card first, the backend pins the Intel card (the one with most memory) and logs it.
+- **`gpu_indexes`** (the `index` values of `GET /system/resources`) maps to the `--device` ids by
+  vendor and name, and several GPUs split the layers across them (llama.cpp's default). A `--device`
+  in the extra args is refused alongside it, and `llama_server_device` only if it names other cards.
+  A CUDA card hidden by `CUDA_VISIBLE_DEVICES` is refused.
+- The memory estimate is sized against the card the load lands on.
 
 ## Slot cache: text-only conversations can be saved
 
@@ -88,15 +116,19 @@ The restore result is in `/inference/status` as `slot_restore_summary` (`{restor
 |---|---|
 | `llama_capabilities` | What the server says it supports |
 | `llama_model_meta` | Includes `n_ctx_train` (the model's own limit) |
-| **`served_context_length`** | **The window this load actually got** |
+| **`served_context_length`** | **The window this load actually got** (one slot's share: `-c` is split across the `-np` slots) |
 | `prefill_strategy`, `slot_restore_summary` | See above |
+| `llama_server_device`, `gpu_devices` | The `--device` this load runs on (named by you, or chosen by the backend on an Intel install) and the GPUs behind it |
+| `llama_server_np`, `n_cpu_moe` | The slots and the expert layers kept on the CPU |
 
 Put `served_context_length` next to `n_ctx_train` to see whether a limit comes from the engine or the model.
 
 ## mmproj: without it, vision does not work
 
-The backend finds a multimodal GGUF's vision projector from the model file and the extra args.
-**If one is detected but the file is missing, loading fails** instead of silently continuing.
+The backend finds a multimodal GGUF's vision projector from `llama_server_mmproj`, the extra args,
+or by looking beside the model file, one folder up, and in the model's Hugging Face cache
+snapshot (BF16 first, then F16). **If one is detected but the file is missing, loading fails**
+instead of silently continuing.
 
 > For gemma-4 in production, add `--image-min-tokens 280` to the extra args (measured).
 

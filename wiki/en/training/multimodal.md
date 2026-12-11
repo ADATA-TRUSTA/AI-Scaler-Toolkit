@@ -1,7 +1,7 @@
 ---
 title: Multimodal fine-tuning
 summary: multimodal_scope for image fine-tuning, the load ordering that must hold, and four model-specific pitfalls for Qwen3.5, gemma-4 and others.
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # Multimodal fine-tuning
@@ -15,6 +15,9 @@ to image training. Model families exercised include SmolVLM, Gemma 4 and Qwen3.5
 |---|---|---|---|
 | `text_only` | Frozen | Frozen | Trained |
 | `text_and_bridge` | Frozen | **Trained** | Trained |
+
+`text_and_bridge` cannot be combined with `method: qlora` (`422`): under QLoRA the bridge is quantized to 4-bit, and a quantized
+tensor cannot be made trainable. Use `lora` to train the bridge, or keep QLoRA with `text_only`.
 
 `text_only` keeps image parsing exactly as pretrained and tunes only "how those features are read".
 `text_and_bridge` is for images far from the pretraining distribution (industrial imagery, document scans).

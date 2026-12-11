@@ -46,7 +46,7 @@
 兩個平台的第一次啟動都會先顯示設定視窗，再開啟應用程式：
 
 1. 檢查電腦（磁碟空間、視窗執行環境、GPU）
-2. 安裝對應 GPU 的 Python 套件（NVIDIA 用 CUDA、Intel 用 XPU）與 llama.cpp 執行環境。同時有 NVIDIA 與 Intel 顯卡時，Windows 會問你要用哪一張，Linux 用 NVIDIA；詳見 [FAQ Q14](faq.md#q14-同時有-nvidia-和-intel-顯卡用的是哪一張)
+2. 安裝對應 GPU 的 Python 套件（NVIDIA 用 CUDA、Intel 用 XPU）與 llama.cpp 執行環境。同時有 NVIDIA 與 Intel 顯卡時，會問你要用哪一張（沒有視窗的安裝用 NVIDIA）；詳見 [FAQ Q14](faq.md#q14-同時有-nvidia-和-intel-顯卡用的是哪一張)
 3. 啟動服務，並下載一個小的入門模型（MiniCPM5-1B），讓模型清單不是空的
 
 大約 5-15 分鐘，網路慢會更久。如果中途中斷，再開一次應用程式即可：它會從中斷的地方繼續，只裝缺少的部分。之後啟動只要幾秒。
@@ -127,7 +127,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | ie
 
 Windows 上的 llama.cpp 不用編譯：設定時會下載官方的預編版。
 
-> **功能支援**：vLLM 只在 **Linux** 上，NVIDIA（CUDA）預設安裝，Intel 要自己開啟（`TRUSTA_SETUP_VLLM=1`）。微調只在 **Linux** 上（CUDA 或 Intel XPU）。Windows 上的引擎是 Transformers 與 llama.cpp。要在有 NVIDIA 顯卡的 Windows 電腦上用 vLLM 或微調，可以在 WSL2（Ubuntu 發行版）裡執行 Linux 版：例如照上面的方式用 `--headless` 執行 AppImage。
+> **功能支援**：vLLM 只在 **Linux** 上，NVIDIA（CUDA）與 Intel（XPU）預設都會安裝，可用 `TRUSTA_SETUP_VLLM=0` 跳過。微調只在 **Linux** 上（CUDA 或 Intel XPU）。Windows 上的引擎是 Transformers 與 llama.cpp。要在有 NVIDIA 顯卡的 Windows 電腦上用 vLLM 或微調，可以在 WSL2（Ubuntu 發行版）裡執行 Linux 版：例如照上面的方式用 `--headless` 執行 AppImage。
 >
 > repo 已經包含前端的靜態檔，不需要 Node.js，也不用另外 build 前端。
 

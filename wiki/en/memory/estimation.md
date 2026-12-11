@@ -1,7 +1,7 @@
 ---
 title: Memory estimation
-summary: Two estimators (HF and GGUF models), the analytic and oracle tracks for GGUF, what each of the five GGUF endpoints answers, and the placement rules taken from llama.cpp.
-updatedAt: 2026-10-29
+summary: Two estimators (HF and GGUF models), the analytic and oracle tracks for GGUF, what each of the five GGUF endpoints answers, the placement rules taken from llama.cpp, and what the estimators do not cover (vLLM, Strata).
+updatedAt: 2026-12-11
 ---
 
 # Memory estimation
@@ -11,7 +11,7 @@ updatedAt: 2026-10-29
 | | HF models | GGUF models |
 |---|---|---|
 | For | Models loaded by transformers | GGUF served by llama.cpp |
-| Endpoints | `POST /inference/estimate_memory` | `POST /inference/estimate_memory/gguf` and four variants |
+| Endpoints | `POST /inference/estimate_memory`, `GET /inference/estimate_memory/{model_name}` | `POST /inference/estimate_memory/gguf` and four variants |
 | Answers | Roughly how much memory | **Which layers go on which device, and whether this configuration fits** |
 
 Their precision is entirely different.
@@ -25,6 +25,15 @@ instantiable; the third needs it downloaded.
 If Hugging Face is unreachable, it probes once (2 s) and remembers, so requests do not each wait
 for a timeout. For gated repos or offline use, the error tells you to provide `HF_TOKEN` or
 download the model first.
+
+`GET /inference/estimate_memory/{model_name}` is the short form of the HF estimator (`quantization`, `batch_size` and
+`sequence_length` as query parameters). When `model_name` is a GGUF model registered on this machine, it **estimates from the
+GGUF file instead**: llama.cpp defaults (`-ngl -1`, f16 KV cache), `sequence_length` as the context length, `quantization`
+and `batch_size` ignored, and the response carries `estimator: "gguf"` and `model_path`. Use `gguf` below to set llama-server's
+options.
+
+There is no estimator for vLLM or Strata: the GGUF endpoints describe what llama.cpp would use, and `gguf/check` says so in `notes`
+when the config's engine is not `llama_server`.
 
 ## GGUF models: two tracks
 
@@ -54,6 +63,13 @@ All under `/inference/estimate_memory/`.
 
 **The `llama_server_args` from `recommend` can be pasted straight into `llama_server_extra_args`**,
 the shortest answer to "it does not load". Measured, its suggestions use 96.6–97.8% of the budget.
+
+`gguf/check` takes the same body as `POST /inference/load_model` and applies the load's own GPU choice (`gpu_indexes`,
+the default device), so the verdict is about the card the model would land on. A Vulkan device id that the system's adapter list
+cannot narrow is resolved through `llama-server --list-devices`; if it still cannot be matched, the budget is reported as
+unknown rather than taken from another card. On an Intel iGPU under Vulkan, experts kept on the CPU (`-ncmoe`) count against
+the GPU budget unless llama-server runs with `--no-host` (and `--no-repack`); a managed load adds both itself, a hand-started
+llama-server needs them added.
 
 When the target is not a GGUF, `gguf/check` returns `400` with a dict `detail` containing a `hint`
 that this endpoint only checks GGUF. The per-device margin follows `llama-fit-params`' `-fitt`

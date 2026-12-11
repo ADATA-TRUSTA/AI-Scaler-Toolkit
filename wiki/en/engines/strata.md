@@ -27,7 +27,7 @@ model**, so you do not set `STRATA_HOME` yourself. Which package depends on the 
 
 | GPU | Package | Deep sleep |
 |---|---|---|
-| NVIDIA (checked first: a PC with both gets this one) | CUDA | **Yes** |
+| NVIDIA (checked first: a PC with both gets this one, unless `TRUSTA_ACCEL=xpu` says the install was made for Intel) | CUDA | **Yes** |
 | Intel Arc (Windows or Linux) | Intel (SYCL) | **No** (see below) |
 | Anything else | None; the `strata` engine is not offered | |
 
@@ -36,24 +36,46 @@ model**, so you do not set `STRATA_HOME` yourself. Which package depends on the 
 > `--sleep-mode`, so the prebuilt engine Strata's own setup downloads (which lacks that flag)
 > cannot be used.
 
-If you run the backend from a source checkout instead, `STRATA_HOME` pointing to an installed
-package (holding `serve/server.py`) makes `strata` appear in `GET /health`'s `supported_engines`;
-the settings are in the Strata section of [`backend/.env.example`](../../../backend/.env.example).
+If you run the backend from a source checkout instead, `TRUSTA_SETUP_STRATA=1` with `setup_env`
+installs the package (on an NVIDIA or an Intel GPU; off by default), or `STRATA_HOME` pointing to
+an installed package (holding `serve/server.py`) makes `strata` appear in `GET /health`'s
+`supported_engines`; the settings are in the Strata section of
+[`backend/.env.example`](../../../backend/.env.example). On Windows the install folder path may be
+at most 110 characters (the install script refuses a longer one).
+
+**Updates.** When the package the build carries is newer than the Strata the backend installed
+earlier, the next load updates that install in place. Only an install the backend made itself is
+touched: a hand-made install, or an engine pinned elsewhere, is left alone.
 
 ### Which GGUF files
 
-Strata's setup accepts a fixed list of GGUF files (the first shard's file name): GSQ-RCO
-(Q2_0, IQ2_XS, IQ3_XXS, IQ3_S), Swift 1.5 (IQ2_XS, IQ3_XXS, IQ3_S), Coder (IQ1_M), Unsloth
-(UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0) and Gyro-S / Gyro-M. Other quantizations,
-including Unsloth's UD-IQ3_XXS and UD-Q2_K_XL, are refused. `GET /config/models` marks each GGUF
-with `strata_supported`, and the Strata menu only offers those.
+Strata's setup accepts a fixed list of GGUF files (the first shard's file name). `GET /config/models`
+marks each GGUF with `strata_supported`, and the Strata menu only offers those. Strata 0.2.28's list:
+
+| Model | Accepted GGUF files |
+|---|---|
+| Qwen3.8-Flash-Next | GSQ-RCO (Q2_0, IQ2_XS, IQ3_XXS, IQ3_S), Swift 1.5 (IQ2_XS, IQ3_XXS, IQ3_S), Coder (IQ1_M), Gyro-S / Gyro-M, and Unsloth (UD-IQ1_M, UD-Q2_0, UD-IQ2_XS, UD-Q2_K_XL, UD-IQ3_XXS, UD-Q3_K_XL, UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL, Q8_0) |
+| Qwen4-35B-A3B | Unsloth UD-IQ3_XXS, UD-IQ4_XS, UD-Q4_K_XL, UD-Q5_K_XL, UD-Q6_K_XL, UD-Q8_K_XL |
+
+Unsloth's UD-IQ4_XS exists as a three-shard and a four-shard set (v3.1); both are accepted. Other
+quantizations are refused.
+
+**Qwen4-35B-A3B needs its own engine build.** An engine is compiled for one model geometry, so the
+package carries a second engine (the `q4_lite` shape) and the run config names it; the backend
+starts that one for these models and the main engine for everything else.
+
+**Your own Qwen4-35B-A3B GGUF** (a fine-tune, another maker's quantization) is also accepted. It
+is recognised by what its header says (the model's geometry and where the per-layer embedding table
+is), not by its name: one file, or two where the second holds that table alone. It is set up as a
+custom build named after the files, and runs as the official build closest to it in size.
 
 ### The first load
 
 If the GGUF has no run config yet, the first load installs the package (if needed) and runs
 Strata's setup against the GGUF **where it already is**; only the expert pack, the draft layer and
-the run config are generated. A file name that is not in the list is refused before any of this.
-Later loads start directly.
+the run config are generated (for Qwen4-35B-A3B, a view of the model's trunk as well). A GGUF that
+is neither in the list nor a recognisable Qwen4-35B-A3B is refused before any of this. Later loads
+start directly. Where Strata keeps what it derives from a model is `STRATA_DATA_DIR`.
 
 ## Intel Arc (SYCL) package
 
@@ -63,6 +85,7 @@ Later loads start directly.
 | `POST /inference/sleep`, `/wake` | Allowed | **409** `This Strata engine has no deep sleep…` |
 | Image reader | `strata-vision` on the GPU | `strata-vision-sycl` on the GPU, `strata-vision` on the CPU as the fallback |
 | `device` in the ready message | `cuda` | `sycl` |
+| Conversation cache | The engine sizes it | The backend adds `--conversation-cache-mib 2048` (`STRATA_SYCL_CONVERSATION_CACHE_MIB`) unless the run config or `strata_extra_args` set it, so a new session reuses a long system prompt |
 
 The Intel engine is built to run on **any x86-64 CPU with AVX2**, not only the one it was built on,
 and a model that is sharded keeps its own file names (as a Hugging Face cache symlink does).
@@ -89,14 +112,30 @@ your strata-<model>.json ──copied, this load's overrides applied──► ST
 **Your file is never modified.** Without `strata_config_path`, the backend looks in `STRATA_HOME`
 for the run config whose first GGUF shard is `model_path`.
 
-## Only four load fields
+## Seven load fields, and `gpu_indexes`
 
 ```
 strata_config_path · strata_max_context · strata_vram_limit_gb · strata_auto_wake
+strata_extra_args · strata_vision · strata_mmproj
 ```
 
-The other startup flags (KV format, KV placement, speculative window, expert cache) stay in the run
-config; edit that file to tune them. This is the opposite of vLLM: **a small API, a rich file**.
+| Field | Effect |
+|---|---|
+| `strata_extra_args` | Engine flags set over the run config's for this load, e.g. `["--resident-budget-gib", "13.3"]`. A flag replaces the run config's flag of the same name (with its values) or is added; the file is not changed. Flags this service decides (`--serve`, `--sleep-mode`, `--vision`, and the token and dump flags) are refused, and so is giving `strata_max_context` or `strata_vram_limit_gb` together with `--max-context` or `--vram-reserve-mib` |
+| `strata_vision` | Image input: `true` on (adds Strata's image encoder when the run config has none), `false` off (also frees the encoder's about 1 GB of RAM), omitted as the run config has it |
+| `strata_mmproj` | The image projector GGUF; omitted: the run config's, else one found beside the model's GGUF or one folder up |
+
+The setup the backend runs uses `--vision no`, so **a model it prepared has no image encoder until a
+load sets `strata_vision: true`**. Turning it on without an mmproj the backend can find is an error.
+
+`gpu_indexes` (the `index` values of `GET /system/resources`) works for every engine; **Strata takes
+exactly one GPU**, and more than one is refused. On NVIDIA it sets the run config's `gpu`, on Intel
+`ONEAPI_DEVICE_SELECTOR`. A GPU of the other vendor than the install's environment is refused. Left
+out, the run config's card is used.
+
+The remaining startup flags (KV format, KV placement, speculative window, expert cache) live in the
+run config; edit that file to keep a change, or use `strata_extra_args` for one load. The API stays
+small, the file is rich.
 
 ### `strata_vram_limit_gb`: less is slower; leave it unset
 
@@ -121,18 +160,34 @@ Always on; it costs nothing until the first sleep.
 Measured (Windows, RTX 5060 Ti 16 GB, GSQ-RCO IQ3_S, two shards of about 78 GB): sleep 1.3 s,
 VRAM from 15,866 to 1,498 MiB; wake 1.0 s, and the conversation continued. The endpoints are shared
 with vLLM: `POST /inference/sleep`, `POST /inference/wake`; see the sleep/wake section of
-[vLLM](vllm.md) for their behaviour.
+[vLLM](vllm.md) for their behaviour. For Strata, `mode: "abort"` ends this service's running
+generations first, and `"wait"` lets them finish. While asleep, a generation request wakes the
+model first, or gets `503` when the load set `strata_auto_wake` to `false` (default `true`).
 
 For a comparison of three ways to give up the GPU at 256K context, see
 [three ways to hand off the GPU](../benchmarks/gpu-handoff.md).
 
 ### The conversation is saved and restored on the next load
 
-On unload the slot is saved to `STRATA_RUNTIME_DIR/slots/<model>.slot-0.bin` and restored on the
-next load. No saved file is not an error: `{"restored": false, "reason": "no saved conversation"}`.
+On unload, and just before a sleep, the slot is saved to `STRATA_RUNTIME_DIR/slots/<model>.slot-0.bin`
+and restored on the next load. An unload while asleep keeps the save made before the sleep (a save
+would have to wake the engine and take back the VRAM). No saved file is not an error:
+`{"restored": false, "reason": "no saved conversation"}`. How the save went is in the unload's
+`slot_save_summary` (`saved`, `tokens`, or a `reason`); a refused save (for example the engine says
+there is not enough RAM) does not stop the unload or the sleep.
 
 > This is not the server-side chat history of `session_id`: what is saved here is the engine's own
 > KV, not a message list.
+
+## Per-request switches
+
+Chat requests (`/v1/chat/completions`) may carry Strata-only fields; other engines never see them:
+
+| Field | Effect |
+|---|---|
+| `strata_amx` | `true` / `false`: the AMX CPU share of prompt reading for this request; omitted: the engine's start-up setting (see [prompt reading with AMX](../benchmarks/strata-amx-prefill.md)) |
+| `strata_checkpoint` | `false` marks a one-shot call (a classifier, a judge) so it does not replace the conversation checkpoint the next turn needs |
+| `strata_prefix` | Where a shared prefix ends (`{"messages": K}`, `{"message": I, "chars": N}` or `{"tokens": N}`); dropped, and logged, when the messages AST sends differ from the request's up to that point |
 
 ## Environment defaults at load
 
@@ -167,6 +222,10 @@ lines of the server log are attached.
 | `STRATA_INSTALL_DIR` | empty | Where that package is installed: empty means next to the project; the desktop app uses a `strata` folder in its data directory |
 | `STRATA_PYTHON` | — | Interpreter for `serve/server.py`, normally Strata's own `.venv` |
 | `STRATA_ENGINE_BINARY` | — | The engine build; written for you when the package is installed |
+| `STRATA_VISION_BINARY` | empty | Strata's image encoder, used when a load turns image input on and the run config has none. Empty: the reader beside the engine |
+| `STRATA_DATA_DIR` | empty | Where Strata keeps what it derives from a model (expert pack, draft layer): gigabytes, minutes to make again. Empty: Strata's own default, beside the install |
+| `TRUSTA_ACCEL` | empty | `cuda` or `xpu`, the accelerator the install chose; decides which package a PC with both GPUs uses. Empty: detect, NVIDIA first |
+| `STRATA_SYCL_CONVERSATION_CACHE_MIB` | `2048` | Intel engine only; RAM for finished conversations. `0` adds nothing |
 | `STRATA_PORT` | `5002` | Loopback port |
 | `STRATA_HEALTH_TIMEOUT` | `900` | Seconds to wait for the model to load |
 | `STRATA_RUNTIME_DIR` | `./.cache/strata` | Run-config copies, server log, saved conversations |

@@ -2,7 +2,7 @@
 
 > 繁體中文: [`../zh/index.md`](../zh/index.md)
 >
-> Written against **backend 0.3.0**. For installation and day-to-day use, see
+> Written against **backend 0.8.1**. For installation and day-to-day use, see
 > [`docs/`](../../docs/installation.en.md). This wiki covers why it behaves the way it does,
 > how to tune it, and how to build on its API.
 

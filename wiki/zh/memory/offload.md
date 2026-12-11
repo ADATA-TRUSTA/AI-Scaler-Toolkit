@@ -1,7 +1,7 @@
 ---
 title: Offload：四種不同的東西
 summary: 「offload」在 AST 裡指四件事：transformers 的權重放置、vLLM 的專家權重 offload、vLLM 的 KV cache 分層、DeepSpeed 的訓練狀態。設定、時機與失敗方式都不同。
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # Offload：四種不同的東西
@@ -15,7 +15,8 @@ updatedAt: 2026-10-29
 | 3 | vLLM KV offload | **KV cache** | `vllm_kv_offloading_size`、`vllm_kv_offloading_disk_path` | vLLM 推論 |
 | 4 | DeepSpeed ZeRO-3 | **參數、optimizer state、gradient** | DeepSpeed profile、`offload_folder` | **訓練** |
 
-llama.cpp 的 `n_cpu_moe`（`-ncmoe`）語意最接近第 2 種；Strata 則是架構上就把專家放 DRAM。
+llama.cpp 的 `n_cpu_moe`（`-ncmoe`）語意最接近第 2 種；Strata 則是架構上就把專家放 DRAM
+（它的常駐專家旗標，例如 `--resident-budget-gib`，可用 `strata_extra_args` 為單次載入設定）。
 
 ## 1. `device_map`（transformers）
 
@@ -24,8 +25,12 @@ llama.cpp 的 `n_cpu_moe`（`-ncmoe`）語意最接近第 2 種；Strata 則是�
 | `cuda:0` | 全放 GPU |
 | `auto` | accelerate 分配；**量化且有 `max_memory` 時**會先在 meta device 量結構再依量化後的預算推導 |
 | `cpu` | 全放 CPU |
+| `xpu:0` 等 `<裝置>:<編號>`（`cuda`、`xpu`、`mps`） | 全放該裝置 |
+| `balanced`、`balanced_low_0`、`sequential` | accelerate 的其他放置策略 |
 | 省略 | **落在 CPU**，不是 GPU |
 
+其他字串會在請求驗證時就被拒絕，而不是幾分鐘後才在 worker 裡失敗。設了 `gpu_indexes` 時，
+`max_memory` 與 `device_map` 裡的 GPU 編號指的是 `GET /system/resources` 的 index。
 詳見 [transformers](../engines/transformers.md)。
 
 ## 2. vLLM 的權重 offload
@@ -70,6 +75,7 @@ GPU ──逐出──► DRAM 層（vllm_kv_offloading_size，GB）──► NV
 |---|---|
 | NVMe offload 吃很多 DRAM | **是真的 RSS，不是 page cache、也不是洩漏**：swap buffer 加 fp32 staging。旋鈕是 `DEEPSPEED_NVME_PINNED_BUDGET_GB` |
 | 多模態 full fine-tune 在 16 GB 放不下 | backward 時 OOM；**DRAM 夠但 VRAM 不夠，CPU offload 救不了**。用 LoRA |
+| Qwen3.8-Flash-Next（`qwen4_exp`）有一張 95 GiB 的 n-gram embedding 表 | 它過不了 ZeRO-3 的載入，所以被放在 ZeRO-3 之外，成為凍結、對著 checkpoint 檔案查表的 CPU 模組。**只能 LoRA**，且只支援全精度 checkpoint |
 
 詳見 [DeepSpeed ZeRO-3 offload](../training/deepspeed-offload.md)。
 

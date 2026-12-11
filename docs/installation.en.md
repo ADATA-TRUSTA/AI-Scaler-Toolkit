@@ -46,7 +46,7 @@ Run `Setup.exe`. It installs for your account only, into `%LOCALAPPDATA%\Program
 On both platforms the first launch shows a setup window and then the application:
 
 1. checks the PC (disk space, the window runtime, the GPU)
-2. installs the Python packages for your GPU (CUDA for NVIDIA, XPU for Intel) and the llama.cpp runtime. With both an NVIDIA and an Intel GPU, Windows asks which one to use and Linux uses NVIDIA; see [FAQ Q14](faq.en.md#q14-i-have-an-nvidia-and-an-intel-gpu-which-one-is-used) to use the Intel one instead
+2. installs the Python packages for your GPU (CUDA for NVIDIA, XPU for Intel) and the llama.cpp runtime. With both an NVIDIA and an Intel GPU, it asks which one to use (an install with no window takes NVIDIA); see [FAQ Q14](faq.en.md#q14-i-have-an-nvidia-and-an-intel-gpu-which-one-is-used) to use the Intel one instead
 3. starts the service and fetches a small starter model (MiniCPM5-1B), so the model list is not empty
 
 This takes 5-15 minutes, longer on a slow connection. If it is interrupted, start the application again: it continues where it stopped and installs only what is missing. Later starts take seconds.
@@ -127,7 +127,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | ie
 
 On Windows llama.cpp is not compiled: setup downloads the official prebuilt release.
 
-> **Feature support**: vLLM runs on **Linux** only, installed by default with NVIDIA (CUDA) and opt-in on Intel (`TRUSTA_SETUP_VLLM=1`). Fine-tuning runs on **Linux** only (CUDA or Intel XPU). On Windows the engines are Transformers and llama.cpp. To use vLLM or fine-tuning on a Windows PC with an NVIDIA GPU, run the Linux version inside WSL2 (an Ubuntu distribution): for example the AppImage with `--headless`, as above.
+> **Feature support**: vLLM runs on **Linux** only, installed by default with NVIDIA (CUDA) and with Intel (XPU), and skipped with `TRUSTA_SETUP_VLLM=0`. Fine-tuning runs on **Linux** only (CUDA or Intel XPU). On Windows the engines are Transformers and llama.cpp. To use vLLM or fine-tuning on a Windows PC with an NVIDIA GPU, run the Linux version inside WSL2 (an Ubuntu distribution): for example the AppImage with `--headless`, as above.
 >
 > Static frontend assets are already included in the repository, so you do not need Node.js or a frontend build.
 

@@ -50,7 +50,7 @@ The NVIDIA build needs a card with compute capability 7.5 or newer (RTX 20 / GTX
 
 ### Q7. vLLM or fine-tuning is missing
 
-Both run on Linux only. vLLM is installed with an NVIDIA GPU; on an Intel GPU it is not installed by default. Fine-tuning works on Linux with NVIDIA or Intel. On Windows the engines are Transformers, llama.cpp and (optional) Strata. With an NVIDIA GPU you can still use them on Windows by running the Linux version inside WSL2 (an Ubuntu distribution), for example the AppImage with `--headless` (see [Installation](installation.en.md#no-desktop-linux-servers)).
+Both run on Linux only. vLLM is installed by default with an NVIDIA or an Intel GPU (skip it with `TRUSTA_SETUP_VLLM=0`). Fine-tuning works on Linux with NVIDIA or Intel. On Windows the engines are Transformers, llama.cpp and (optional) Strata. With an NVIDIA GPU you can still use them on Windows by running the Linux version inside WSL2 (an Ubuntu distribution), for example the AppImage with `--headless` (see [Installation](installation.en.md#no-desktop-linux-servers)).
 
 ### Q8. The service will not start: the port is in use
 
@@ -78,7 +78,7 @@ The API is at `http://127.0.0.1:8571`, documented at `/docs`. See [Usage → Con
 
 ### Q14. I have an NVIDIA and an Intel GPU: which one is used?
 
-When only one of the two has a real card for the toolkit, that card is used. With both, **Windows** asks you which one at the first install (an older Intel part such as UHD or HD Graphics is not offered beside an NVIDIA card), remembers the answer, and keeps one environment per card: change it later in Settings → **Graphics card**. On **Linux** the Intel card is not offered beside an NVIDIA card yet, so the NVIDIA card is used; to use the Intel one instead, set the environment variable `TRUSTA_ACCEL=xpu` for your account, start the application, and use Settings → Environment → **Reinstall the environment**. A GGUF model's card is set by the model's own device setting, and ComfyUI is chosen separately: pick its card in Settings → Components.
+When only one of the two has a real card for the toolkit, that card is used. With both, the first install asks you which one (an older Intel part such as UHD or HD Graphics is not offered beside an NVIDIA card, and on **Linux** an Intel card is offered only once its compute runtime is installed), remembers the answer, and keeps one environment per card: change it later in Settings → **Graphics card**. An install with no window (`--headless`) takes NVIDIA. To force the Intel card instead, set the environment variable `TRUSTA_ACCEL=xpu` for your account, start the application, and use Settings → Environment → **Reinstall the environment**. A GGUF model's card is set by the model's own device setting, and ComfyUI is chosen separately: pick its card in Settings → Components.
 
 ### Q15. What should I do if fine-tuning with DeepSpeed hits offload / buffer / swapper errors?
 

@@ -1,7 +1,7 @@
 ---
 title: 多模態微調
 summary: 圖片微調的 multimodal_scope、必須遵守的載入順序，以及 Qwen3.5、gemma-4 等模型特有的四個坑。
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # 多模態微調
@@ -15,6 +15,9 @@ updatedAt: 2026-10-29
 |---|---|---|---|
 | `text_only` | 凍結 | 凍結 | 訓練 |
 | `text_and_bridge` | 凍結 | **訓練** | 訓練 |
+
+`text_and_bridge` 不能與 `method: qlora` 併用（`422`）：QLoRA 下 bridge 會被量化成 4-bit，量化後的 tensor 無法設為可訓練。
+要訓練 bridge 請用 `lora`，或維持 QLoRA 但用 `text_only`。
 
 `text_only` 讓圖片的解析完全保持預訓練的樣子，只調整「對這些特徵的解讀」。
 `text_and_bridge` 適合圖片領域離預訓練分布很遠的情況（工業影像、文件掃描）。

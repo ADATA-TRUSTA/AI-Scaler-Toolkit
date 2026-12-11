@@ -1,12 +1,13 @@
 ---
 title: Fine-tuning overview
-summary: The fine-tuning flow, two strategies, two orderings that must not be broken, the phase lifecycle, and how to read the live event stream (SSE).
-updatedAt: 2026-10-29
+summary: The fine-tuning flow, choosing GPUs, two strategies, two orderings that must not be broken, the phase lifecycle, and how to read the live event stream (SSE).
+updatedAt: 2026-12-11
 ---
 
 # Fine-tuning overview
 
 > Fine-tuning is **Linux only** (WSL2 counts). Elsewhere `POST /training/start` returns `501` with the reason.
+> On an Intel XPU environment it runs on **one card without DeepSpeed**: `use_deepspeed` or `num_gpus > 1` returns `501` there.
 
 ## The one-minute version
 
@@ -26,7 +27,8 @@ spawn the training worker
 ```
 
 **One job at a time.** And **training does not exclude inference**: unload the inference model
-before training, or a 16 GB card will usually run out of memory.
+before training, or a 16 GB card will usually run out of memory. If a model is loaded, the `/training/start` response
+carries a `warnings` entry saying so.
 
 ## Methods and strategies
 
@@ -53,9 +55,23 @@ before training, or a 16 GB card will usually run out of memory.
 | Dataset field names | `text_field`, `prompt_field`, `completion_field`, `messages_field` |
 | Evaluation | `eval_split_ratio`, `eval_steps`, `eval_split_seed` |
 | DeepSpeed | `use_deepspeed`, `deepspeed_profile`, `deepspeed_config`, `offload_folder` |
-| Other | `packing`, `gradient_checkpointing`, `use_flash_attention`, `num_gpus`, `max_seq_length` |
+| GPUs | `gpu_indexes`, `num_gpus` |
+| Other | `packing`, `gradient_checkpointing`, `use_flash_attention`, `max_seq_length` |
 
 Full example: `GET /examples/training`.
+
+### Choosing the GPUs
+
+`gpu_indexes` uses the card numbers of `GET /system/resources` (`gpus[].index`), as for `POST /inference/load_model`; its spec mode
+says per card (`fine_tuning`, `fine_tuning_issue`) whether a run can take it.
+
+- With `gpu_indexes`, `num_gpus` follows from it. Leave `num_gpus` out: a value that disagrees is refused (`400`). An empty
+  list is refused too.
+- Without it, `num_gpus: 1` trains on the first card the service may use, and `num_gpus > 1` on the first `num_gpus` visible
+  NVIDIA cards (DeepSpeed, launched with `--include`).
+- A `CUDA_VISIBLE_DEVICES` the service itself runs with limits the cards: a card it hides is refused, and so is asking for more
+  GPUs than are visible (`400` at start, not a failure minutes later).
+- Cards must be of one vendor, the backend environment's (`TRUSTA_ACCEL`); more than one card needs NVIDIA.
 
 ### Keep `save_steps` small
 
@@ -63,6 +79,12 @@ Not for save frequency, but for **what you lose when a long run is interrupted**
 no resume**; you restart from the last checkpoint. Measured: on a GPU that also drives the display,
 a ZeRO-3 run was killed after about 61 minutes by the driver watchdog (`cudaErrorLaunchTimeout`).
 See [Pitfalls found by running it](../operations/known-pitfalls.md).
+
+### A failed GGUF export is not a failed run
+
+When training and saving finish but the final merge or GGUF conversion fails, the job ends in `error` (no GGUF was produced),
+but the message says the weights are saved in `output_dir` and to convert them with `POST /config/models/convert` instead of
+training again. This holds for single-GPU and multi-GPU runs alike.
 
 ### The eval split happens before anything touches the data
 
@@ -112,7 +134,7 @@ Each job has one structured event stream, written to two files:
 | `ts` | yes | Unix time (float) |
 | `seq` | yes | Monotonic; **what resuming uses** |
 | `job_id` | yes | |
-| `type` | yes | `stage` (phase change) / `resource` (GPU, DRAM, SSD snapshot) / `metric` (loss, lr…) / `error` / `info` |
+| `type` | yes | `stage` (phase change) / `resource` (GPU, DRAM, SSD snapshot; with several GPUs, the memory of every rank's card, also inside a container) / `metric` (loss, lr…) / `error` / `info` |
 | `phase`, `msg`, `data` | no | |
 
 ### Two ways to read it
@@ -124,7 +146,8 @@ Each job has one structured event stream, written to two files:
 
 - To resume after a disconnect, send the last `seq` you received in the `Last-Event-ID` header
   (or `?since=`); the header wins.
-- A `stage` event with a terminal phase means the job is over.
+- A `stage` event with a terminal phase means the job is over. The stream stays open a little longer so the worker's final
+  memory summary, written after it, still arrives, then closes.
 - Behind a reverse proxy, **turn off the proxy's buffering**, or events pile up and arrive at once.
   See [Behind a reverse proxy](../operations/reverse-proxy.md).
 - The event files are on disk, so **history survives a service restart**, and a job started by any

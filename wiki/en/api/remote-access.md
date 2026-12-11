@@ -1,7 +1,7 @@
 ---
 title: Remote access and the trust boundary
 summary: Who may call the service — this machine, other machines, and web pages in a browser each have their own rules; only the inference API is open by default, and wrong keys get locked out.
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # Remote access and the trust boundary
@@ -18,7 +18,8 @@ to the network down to what it is for**.
 
 ## Three sources, three sets of rules
 
-The decision is based on **the TCP peer address**, never on a header the client can set.
+The decision is based on **the TCP peer address**, never on a header the client can set. The
+server is started with uvicorn's `proxy_headers` off, so `X-Forwarded-For` is never read.
 
 | Source | Needs | Can use |
 |---|---|---|
@@ -50,8 +51,11 @@ key, it returns everything (including `supported_engines`).
 
 ### Wrong keys get locked out
 
-**10 wrong keys within a minute → that address is locked for 5 minutes** (`429`).
+**10 wrong keys within a minute → that address is locked for 5 minutes** (`429`, with a
+`Retry-After` header).
 
+- A wrong key sent to `/health` counts too (a locked-out address is not checked there at all, so the
+  open path is no way around the lockout).
 - The lockout lives in memory and is forgotten on restart.
 - The log records the address, not what was sent — a wrong key may be a mistyped real one.
 - **A refused path is not a wrong key**, so a mistyped URL does not lock you out.
@@ -79,15 +83,19 @@ CORS allows only local origins, without credentials.
 | vLLM's admin endpoints | Sleep/wake and similar for local programs only; `/collective_rpc`, `/update_weights` and the rest return 404 |
 | Extra args in a load request | Flags the service owns (`--host`, `--port`, `--api-key`, `--cors-*`…) are refused |
 | `llama_server_url` | Loopback only |
+| `use_rag` from another machine | Ignored (switched off, the request still runs): the `/rag/*` routes are closed to other machines by default, and `use_rag` would be a way round that |
+| Image inputs | `file://` URLs, local paths and UNC paths are refused (`400`); only `data:` and `http(s)` URLs pass, so a remote key cannot make the service read host files |
 
 ## Behind a reverse proxy
 
-**This layer depends on the peer address, and a proxy changes it.** Neither outcome is what you want:
+**This layer depends on the peer address, and a proxy changes it.** The backend never reads
+`X-Forwarded-For` (or any other header) to find the real client, so whatever the proxy sends, it
+sees the proxy:
 
-| Proxy | Peer address the backend sees | Result |
+| Where the proxy runs | Peer address the backend sees | Result |
 |---|---|---|
-| Does not send `X-Forwarded-For` | The proxy (127.0.0.1) | **Every outside request counts as local: everything is open** |
-| Sends `X-Forwarded-For` | The real client | **The web interface and management API all return `403`** |
+| On the same machine (nginx on `127.0.0.1`) | The proxy (127.0.0.1) | **Every outside request counts as local: everything is open** (apart from the browser `Host` / `Origin` checks for this machine). `SERVICE_API_KEY` and `SERVICE_REMOTE_ACCESS` have no effect |
+| On another machine | The proxy's address | Every request counts as "another machine": it needs the key, gets only `/v1/` by default, and **the web interface returns `403`** |
 
 So behind a proxy, **authentication is the proxy's job**. See [Behind a reverse proxy](../operations/reverse-proxy.md).
 

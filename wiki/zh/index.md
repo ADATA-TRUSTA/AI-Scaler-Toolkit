@@ -2,7 +2,7 @@
 
 > English: [`../en/index.md`](../en/index.md)
 >
-> 內容對應 **後端 0.3.0**。安裝與日常操作請看 [`docs/`](../../docs/installation.md)；
+> 內容對應 **後端 0.8.1**。安裝與日常操作請看 [`docs/`](../../docs/installation.md)；
 > 這裡寫的是「為什麼會這樣、怎麼調、怎麼在 API 上開發」。
 
 ## 從哪裡開始

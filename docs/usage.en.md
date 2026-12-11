@@ -24,7 +24,7 @@ Only one copy runs at a time; starting it again brings the existing window forwa
 | Startup | Start automatically with Windows / when you log in (on by default), so the service is there for other applications. It does nothing at login until the first setup has been completed |
 | Ports | The application port, `8571` by default. Change it if something else uses it |
 | Network | **Let another computer use this machine's model**, and the API key other computers need (below) |
-| Graphics card | Lists the cards the application can build an environment for and how much memory each has. The first environment is built for the card chosen at first install; **Switch** changes to a card whose environment is already built (seconds), **Install and switch** builds the other one beside it (long), and **Remove** deletes the environment of a card that is not in use. Switching restarts the service and unloads the model. Which card a GGUF model runs on is decided by the model's own device setting, not by this choice |
+| Graphics card | Shown only when two cards can be chosen between (an NVIDIA and an Intel card). Lists them, each with the size of its installed environment or the download it needs. The first environment is built for the card chosen at first install; **Switch** changes to a card whose environment is already built (seconds), **Install and switch** builds the other one beside it (long), and **Remove** deletes the environment of a card that is not in use. Switching restarts the service and unloads the model. Which card a GGUF model runs on is decided by the model's own device setting, not by this choice |
 | Environment | **Reinstall the environment**: removes the installed Python packages and GPU runtime and sets them up again. Your models are kept. Use it when setup or a load fails in a way that a restart does not fix |
 | Updates | Shows the installed version. **Check now** asks GitHub for a newer release; **Update now** downloads it, checks it, installs it and reopens the application |
 | Components | Optional third-party tools, installed for your account (below) |
@@ -89,6 +89,8 @@ curl http://127.0.0.1:8571/inference/load_model \
   -H "Content-Type: application/json" \
   -d '{"model_path": "/path/to/model.gguf", "model_name": "my-model", "engine": "llama_server", "n_gpu_layers": -1, "n_ctx": 8192}'
 ```
+
+On a machine with more than one GPU, add `"gpu_indexes": [0, 1]` to choose the cards the load may use; every engine takes it, and a selection that engine cannot honour is refused with a message. `GET /system/resources?mode=spec` lists each GPU with the engines that can load on it. The configuration panel of the web interface has the same multi-select list, and fine-tuning takes `gpu_indexes` too.
 
 Then:
 

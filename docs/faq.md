@@ -50,7 +50,7 @@ NVIDIA 版需要 compute capability 7.5 以上的顯卡（RTX 20／GTX 16 系列
 
 ### Q7. 找不到 vLLM 或微調
 
-兩者都只在 Linux 上。有 NVIDIA GPU 時會裝 vLLM；Intel GPU 預設不裝。微調在 Linux 上的 NVIDIA 或 Intel 都可以。Windows 上的引擎是 Transformers、llama.cpp 與（選用的）Strata。有 NVIDIA 顯卡的話，還是可以在 Windows 上用：在 WSL2（Ubuntu 發行版）裡執行 Linux 版，例如用 `--headless` 執行 AppImage（見[安裝](installation.md#沒有桌面linux-伺服器)）。
+兩者都只在 Linux 上。有 NVIDIA 或 Intel GPU 時預設都會裝 vLLM（用 `TRUSTA_SETUP_VLLM=0` 可跳過）。微調在 Linux 上的 NVIDIA 或 Intel 都可以。Windows 上的引擎是 Transformers、llama.cpp 與（選用的）Strata。有 NVIDIA 顯卡的話，還是可以在 Windows 上用：在 WSL2（Ubuntu 發行版）裡執行 Linux 版，例如用 `--headless` 執行 AppImage（見[安裝](installation.md#沒有桌面linux-伺服器)）。
 
 ### Q8. 服務起不來：port 被佔用
 
@@ -78,7 +78,7 @@ API 在 `http://127.0.0.1:8571`，說明在 `/docs`。見[使用 → 連接其�
 
 ### Q14. 同時有 NVIDIA 和 Intel 顯卡，用的是哪一張？
 
-兩者之中只有一張是工具能用的真實顯示卡時，就用那一張。兩張都能用時，**Windows** 在第一次安裝會問你要哪一張（較舊的 Intel 顯示晶片，如 UHD、HD Graphics，不會和 NVIDIA 顯卡並列供選），記住你的答案，並讓每張卡各有一份環境：之後在 Settings → **Graphics card** 更改。**Linux** 目前不會把 Intel 顯卡列為 NVIDIA 顯卡旁的選項，所以用 NVIDIA；要改用 Intel：替你的帳號設定環境變數 `TRUSTA_ACCEL=xpu`，打開應用程式，再用 Settings → Environment → **Reinstall the environment**。GGUF 模型用哪張卡由模型自己的裝置設定決定；ComfyUI 另外選：在 Settings → Components 選它要用的顯示卡。
+兩者之中只有一張是工具能用的真實顯示卡時，就用那一張。兩張都能用時，第一次安裝會問你要哪一張（較舊的 Intel 顯示晶片，如 UHD、HD Graphics，不會和 NVIDIA 顯卡並列供選；在 **Linux** 上，Intel 顯卡要在它的運算執行環境裝好後才會列為選項），記住你的答案，並讓每張卡各有一份環境：之後在 Settings → **Graphics card** 更改。沒有視窗的安裝（`--headless`）用 NVIDIA。要強制用 Intel：替你的帳號設定環境變數 `TRUSTA_ACCEL=xpu`，打開應用程式，再用 Settings → Environment → **Reinstall the environment**。GGUF 模型用哪張卡由模型自己的裝置設定決定；ComfyUI 另外選：在 Settings → Components 選它要用的顯示卡。
 
 ### Q15. 用 DeepSpeed 做 fine-tune 時出現 offload / buffer / swapper 類錯誤怎麼辦？
 

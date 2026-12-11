@@ -1,7 +1,7 @@
 ---
 title: "Offload: four different things"
 summary: In AST "offload" means four things — transformers weight placement, vLLM expert-weight offload, vLLM's tiered KV cache, and DeepSpeed's training state. Settings, timing and failure modes all differ.
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # Offload: four different things
@@ -15,7 +15,8 @@ updatedAt: 2026-10-29
 | 3 | vLLM KV offload | **KV cache** | `vllm_kv_offloading_size`, `vllm_kv_offloading_disk_path` | vLLM inference |
 | 4 | DeepSpeed ZeRO-3 | **Parameters, optimizer state, gradients** | DeepSpeed profile, `offload_folder` | **Training** |
 
-llama.cpp's `n_cpu_moe` (`-ncmoe`) is closest to #2; Strata keeps experts in DRAM by design.
+llama.cpp's `n_cpu_moe` (`-ncmoe`) is closest to #2; Strata keeps experts in DRAM by design (its resident-expert
+flags, such as `--resident-budget-gib`, can be set for one load with `strata_extra_args`).
 
 ## 1. `device_map` (transformers)
 
@@ -24,8 +25,12 @@ llama.cpp's `n_cpu_moe` (`-ncmoe`) is closest to #2; Strata keeps experts in DRA
 | `cuda:0` | Everything on the GPU |
 | `auto` | accelerate splits; **when quantizing with `max_memory`**, the structure is measured on the meta device first and placed against the quantized budget |
 | `cpu` | Everything on the CPU |
+| `xpu:0` and other `<device>:<n>` names (`cuda`, `xpu`, `mps`) | Everything on that device |
+| `balanced`, `balanced_low_0`, `sequential` | accelerate's other placement strategies |
 | Omitted | **Lands on the CPU**, not the GPU |
 
+Any other string is refused when the request is validated, not minutes later in the worker. With `gpu_indexes` set, the GPU
+numbers in `max_memory` and `device_map` are `GET /system/resources` indexes.
 See [transformers](../engines/transformers.md).
 
 ## 2. vLLM weight offload
@@ -72,6 +77,7 @@ NVMe. Five profiles are built in, named `<where parameters go>_<where the optimi
 |---|---|
 | NVMe offload uses a lot of DRAM | **Real RSS, not page cache, and not a leak**: swap buffers plus fp32 staging. The knob is `DEEPSPEED_NVME_PINNED_BUDGET_GB` |
 | Multimodal full fine-tuning does not fit in 16 GB | OOM in backward; **enough DRAM does not help when VRAM runs out**. Use LoRA |
+| Qwen3.8-Flash-Next (`qwen4_exp`) has a 95 GiB n-gram embedding table | It cannot pass through ZeRO-3's load, so it is kept outside ZeRO-3 as a frozen CPU lookup over the checkpoint files. **LoRA only**, full-precision checkpoint only |
 
 See [DeepSpeed ZeRO-3 offload](../training/deepspeed-offload.md).
 

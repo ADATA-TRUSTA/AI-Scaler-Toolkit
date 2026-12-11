@@ -1,7 +1,7 @@
 ---
 title: 關於本 wiki
 summary: 本 wiki 寫什麼、不寫什麼、怎麼寫，以及對應哪一個版本。
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # 關於本 wiki
@@ -33,7 +33,7 @@ updatedAt: 2026-10-29
 
 | 元件 | 版本 |
 |---|---|
-| 後端 | **0.3.0**（vLLM 0.28.0、transformers 5.15.0、DeepSpeed 0.19.2） |
+| 後端 | **0.8.1**（vLLM 0.35.0rc1.dev342、transformers 5.25.1、DeepSpeed 0.19.2） |
 
 各頁的 `updatedAt` 是最後一次核對的日期。新版本的行為若與本 wiki 不同，**以程式碼為準**。
 

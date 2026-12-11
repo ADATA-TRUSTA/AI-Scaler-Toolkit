@@ -1,7 +1,7 @@
 ---
 title: About this wiki
 summary: What this wiki covers and does not, how it is written, and which version it describes.
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # About this wiki
@@ -38,7 +38,7 @@ them instead of repeating them.
 
 | Component | Version |
 |---|---|
-| Backend | **0.3.0** (vLLM 0.28.0, transformers 5.15.0, DeepSpeed 0.19.2) |
+| Backend | **0.8.1** (vLLM 0.35.0rc1.dev342, transformers 5.25.1, DeepSpeed 0.19.2) |
 
 Each page's `updatedAt` is the date it was last checked. If a newer version behaves differently
 from what is written here, **the code wins**.

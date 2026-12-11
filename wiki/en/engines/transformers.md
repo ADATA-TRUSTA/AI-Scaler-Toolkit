@@ -1,7 +1,7 @@
 ---
 title: The transformers engine
 summary: The only engine that generates inside the worker and the only one that needs no conversion, which makes it the place to check a fresh fine-tune. Includes device_map and quantization caveats.
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # The transformers engine
@@ -25,18 +25,26 @@ Carried out by `accelerate`.
 
 | Value | Result |
 |---|---|
-| `cuda:0` | Everything on the GPU |
-| `auto` | accelerate splits across GPU/CPU |
+| `cuda:0` (or `cuda:N`, `xpu:N`) | Everything on that GPU |
+| `auto` | accelerate splits across GPU/CPU. **The default when the field is omitted** |
+| `balanced`, `balanced_low_0`, `sequential` | The other accelerate placement strategies |
 | `cpu` | Everything on the CPU |
-| **Omitted** | **Lands on `cpu`**, not the GPU |
-| `none` | ⚠️ Passed to `from_pretrained` as-is and fails (`ValueError`) |
+| `null` | No placement given: loads on the `cpu`, not the GPU |
+| `none`, or any other string | Refused before the load starts (`422`), naming what is accepted |
+| An object, e.g. `{"": 0, "cpu": "cpu"}` | Passed to accelerate as it is |
 
-> ⚠️ `GET /config/offload_types` lists `none` ("Keep all in GPU"), but in 0.3.0 sending it fails
-> the load. **To keep everything on the GPU, use `cuda:0`**; to split automatically, use `auto`.
+> `GET /config/offload_types` offers `cuda:0` ("No Offload", keep all in the GPU), `cpu` and `auto`.
+> It used to list `none`, which transformers rejects; **to keep everything on the GPU, use
+> `cuda:0`**, and to split automatically, `auto`.
+
+`gpu_indexes` (the `index` values of `GET /system/resources`) limits the worker to those GPUs, which
+must all be of one vendor (the torch build's). Inside the worker they are numbered 0..n-1, and the
+GPU numbers in `max_memory` and `device_map` are then read as `/system/resources` indexes too.
 
 ### Placement is derived only when quantizing
 
-Three conditions must all hold: **quantization is requested** (`int4`/`int8`),
+Three conditions must all hold: **quantization is requested** (`int4`/`int8`; `nf4`/`fp4` are
+accepted too, and `int4` is built as nf4 unless `fp4` is asked for),
 `device_map == "auto"`, and **`max_memory` is given**. The model is then built once on the
 `meta` device to measure its structure, and placed against a budget scaled for the quantized size.
 Without quantization, accelerate's `"auto"` is used as-is.
@@ -45,6 +53,13 @@ Without quantization, accelerate's `"auto"` is used as-is.
 
 `accelerate` does not recognise `"xpu:N"`, so when the target is an XPU the model is loaded to the
 CPU and moved afterwards.
+
+## Windows: Hub kernels are off
+
+transformers 5.25 loads every model with Hub kernels unless told otherwise, and those layers import
+Triton, which Windows does not have (a load ended with "No module named 'triton'"). On Windows the
+backend sets `USE_HUB_KERNELS=NO` when you have not, so the model runs its own layers. Linux keeps
+the default.
 
 ## Placement reported after loading
 

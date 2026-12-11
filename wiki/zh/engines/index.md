@@ -1,7 +1,7 @@
 ---
 title: 推論引擎怎麼選
 summary: transformers、llama.cpp、vLLM、Strata 四個推論引擎的取捨，以及它們共通的行為。
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # 推論引擎怎麼選
@@ -11,7 +11,7 @@ updatedAt: 2026-10-29
 | | `transformers` | `llama_server`（llama.cpp） | `vllm` | `strata` |
 |---|---|---|---|---|
 | 模型格式 | HF safetensors | **GGUF** | HF safetensors | GGUF（大型 MoE） |
-| 平台 | 全平台 | 全平台 | **Linux** | **NVIDIA** 與 **Intel Arc**（Intel 沒有 deep sleep），選用元件 |
+| 平台 | 全平台 | 全平台 | **Linux**（NVIDIA 或 Intel GPU） | **NVIDIA** 與 **Intel Arc**（Intel 沒有 deep sleep），選用元件 |
 | 執行方式 | 在後端的 worker 行程內 | 管理一個子行程 | 管理一個子行程 | 管理一個子行程 |
 | 併發 | 弱（一次一個 forward） | `-np` 個 slot | **強**（continuous batching） | 以單人為主 |
 | 量化 | bitsandbytes int8／int4 | GGUF 內建 | AWQ／GPTQ／FP8 等 | GGUF 內建 |
@@ -34,7 +34,7 @@ updatedAt: 2026-10-29
 
 ## 四個引擎共通的事
 
-**一、一次只能載一個模型。** 載入不同模型或不同設定回 `409`，要先卸載。
+**一、一次只能載一個模型。** 載入不同模型或不同設定回 `409`，要先卸載。只有設定不同時，訊息會列出哪些欄位不同。
 
 **二、卸載的意思不同。** transformers 是結束 worker 行程（VRAM 才收得回來）；
 server engine 是停掉子行程。llama.cpp 與 Strata 會在這時把對話的 KV 存檔。
@@ -42,6 +42,11 @@ server engine 是停掉子行程。llama.cpp 與 Strata 會在這時把對話的
 **三、`quantization` 欄位只對 transformers 有效。** GGUF 的量化在檔案裡；vLLM 用 `vllm_quantization`。
 
 **四、`/inference/status` 的欄位因引擎而異。** 呼叫端要容忍缺值。
+
+**五、`gpu_indexes` 為每個引擎選 GPU。** 給 `GET /system/resources` 的 `index`，後端會依引擎翻譯。
+transformers 與 vLLM 只收同一廠牌的 GPU，llama.cpp 可以混廠牌，Strata 只收一張，空陣列會被拒絕（`400`）。
+每個引擎都只用後端安裝時選定的加速器的 GPU（`TRUSTA_ACCEL`：`cuda` 對 NVIDIA、`xpu` 對 Intel）；
+`GET /system/resources` 每張 GPU 的 `engines` 會說明這台機器上哪些引擎能用它、不能用的原因。
 
 ## 各引擎的細節
 

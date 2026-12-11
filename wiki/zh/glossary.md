@@ -1,7 +1,7 @@
 ---
 title: 術語表
 summary: 在這個專案裡意思與一般用法不同、或同一個字在不同地方指不同東西的術語。
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # 術語表
@@ -34,7 +34,7 @@ updatedAt: 2026-10-29
 
 | 引擎 | 值 | 怎麼指定 |
 |---|---|---|
-| transformers | `int4`／`int8`／`none`（bitsandbytes） | `quantization` 欄位 |
+| transformers | `int4`／`int8`／`none`（bitsandbytes；`nf4`／`fp4` 也接受） | `quantization` 欄位 |
 | llama.cpp、Strata | 寫在 GGUF 裡（`Q4_K_M` 等） | 選哪個 GGUF 檔 |
 | vLLM | AWQ／GPTQ／FP8… | `vllm_quantization` 欄位 |
 
@@ -51,6 +51,17 @@ updatedAt: 2026-10-29
 ### `job` 與 `task`
 
 沒有語意差別，只是命名不一致：下載用 `task_id`，GGUF 轉換與訓練用 `job_id`。
+
+### GPU 編號
+
+| 在哪 | 意思 |
+|---|---|
+| `gpu_indexes`、`GET /system/resources` 的 `gpus[].index` | 本服務自己的編號：NVIDIA 卡在前（nvidia-smi 的順序），接著 Intel 卡（torch.xpu 的順序），最後是只有 OS 看得到的 adapter |
+| `llama_server_device`（`--device`） | llama-server build 自己的 id（`CUDA0`、`SYCL0`、`Vulkan1`）：Vulkan build 依 loader 的順序替每張 adapter 編號，NVIDIA 的也算 |
+| Strata run config 的 `gpu` | nvidia-smi 的編號 |
+| `max_memory`、`device_map`（transformers） | worker 自己的 0..n-1；設了 `gpu_indexes` 時改當成 `/system/resources` 的 index 來讀 |
+
+**某一列的號碼拿到另一列是無效的。** 該給的是 `gpu_indexes`，後端會依引擎翻譯。
 
 ### context 長度
 
@@ -72,7 +83,7 @@ updatedAt: 2026-10-29
 | **phase** | 訓練的細粒度階段（`loading_model`、`training`、`saving`…）；`status` 是粗粒度的 |
 | **slot** | llama-server 的併發槽（`-np`）。純文字模型的 slot KV 可以存檔與還原 |
 | **mmproj** | 多模態 GGUF 的視覺投影檔。**少了它，視覺就是不會動，而且不會報錯** |
-| **sleep／wake** | 放掉 GPU 但不卸載模型。vLLM 會丟掉 KV；Strata 連對話一起保住 |
+| **sleep／wake** | 放掉 GPU 但不卸載模型。vLLM 會丟掉 KV；Strata 連對話一起保住（它的 Intel 版沒有 deep sleep） |
 | **run config** | Strata 的模型描述檔（`strata-<model>.json`），由 Strata 的 setup 產生 |
 
 ## 相關

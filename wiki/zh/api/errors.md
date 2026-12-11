@@ -1,7 +1,7 @@
 ---
 title: 錯誤模型
-summary: 狀態碼在這個服務裡的實際語意、detail 的三種形狀、串流開始之後的錯誤怎麼送，以及 OOM 與 vLLM 啟動失敗的分類。
-updatedAt: 2026-10-29
+summary: 狀態碼在這個服務裡的實際語意、detail 的三種形狀、串流開始之後的錯誤怎麼送、引擎自己的拒絕怎麼轉出，以及 OOM 與 vLLM 啟動失敗的分類。
+updatedAt: 2026-12-11
 ---
 
 # 錯誤模型
@@ -27,19 +27,22 @@ updatedAt: 2026-10-29
 > `422` 的 `msg` 常帶 pydantic 的 `"Value error, "` 前綴；跨欄位的規則（例如「這個 offload 設定不會有任何作用」）
 > 的 `loc` 不指向任何欄位。
 
+> `detail` 的一個例外：對沒載入、或不是以該名稱提供的模型呼叫 `GET /v1/models/{model}`，回 `404` 與 OpenAI 風格的內容，
+> `{"error": {"message": ..., "type": "invalid_request_error", "code": "model_not_found"}}`。
+
 ## 狀態碼的語意
 
 | 碼 | 意思 |
 |---|---|
-| `400` | 參數不合法，或不符合領域規則（例如對非 GGUF 做 GGUF 估算） |
+| `400` | 參數不合法，或不符合領域規則（對非 GGUF 做 GGUF 估算；載入無法執行的 `gpu_indexes` 或 `llama_server_device`；Hub 回報不存在的 model id；以本機檔案當圖片輸入；沒有載入模型就呼叫 chat）。另外還有**引擎伺服器自己對它拒絕的請求回的 `400`、`413`、`422`**，原樣轉出 |
 | `404` | 指定的資源不存在（task、job、模型、檔案） |
-| **`409`** | **目前的狀態不允許**：模型已載入或正在載入、訓練進行中、重複刪除、sleep／wake 狀態不對、引擎不支援 sleep |
+| **`409`** | **目前的狀態不允許**：模型已載入、正在載入或正在卸載（含同一模型但設定不同的載入）、重複刪除、label 已存在、取消一個不在執行中的任務、sleep／wake 狀態不對、引擎不支援 sleep（例如 Intel 版 Strata） |
 | `410` | `POST /inference/chat` 已廢棄 |
 | `422` | 請求驗證失敗 |
-| `500` | 未預期的例外 |
+| `500` | 未預期的例外。包括已有訓練在跑時又開始訓練（`detail`：*Training is already in progress*），那不是 `409` |
 | **`501`** | **這台機器不支援**：非 Linux 上微調、vLLM 未安裝 |
 | `502` | sleep／wake 時引擎那邊失敗 |
-| `503` | 模型睡著且 auto-wake 關閉，附 `Retry-After: 1` |
+| `503` | 模型睡著且 auto-wake 關閉，附 `Retry-After: 1`；或沒有載入模型時收到帶 `tools` 的 chat 請求（*Model not loaded*；稍後再試）；或讀不到 llama-server 的裝置清單而拒絕了 `gpu_indexes` |
 | **`507`** | **OOM**，`detail` 帶 `is_oom` 與 `suggestions` |
 
 三個刻意的選擇：
@@ -56,9 +59,9 @@ updatedAt: 2026-10-29
 
 | 碼 | 什麼時候 |
 |---|---|
-| `401` | 別台機器沒帶 key 或 key 錯 |
+| `401` | 別台機器沒帶 key 或 key 錯（附 `WWW-Authenticate: Bearer`） |
 | `403` | 別的網站的網頁、`Host` 不是 localhost 或 IP、路徑不在允許清單、遠端存取沒開 |
-| `429` | 同一位址錯太多次 key，被鎖定 |
+| `429` | 同一位址錯太多次 key，被鎖定（附 `Retry-After`） |
 
 逐條說明見 [從症狀反查](../operations/troubleshooting.md#別台機器連不上)。
 
@@ -69,6 +72,8 @@ updatedAt: 2026-10-29
 ```
 data: {"error": {"message": "CUDA out of memory...", "type": "server_error"}}
 ```
+
+若是引擎伺服器自己拒絕了請求（`400`、`413`、`422`），`type` 會是 `invalid_request_error`，讓用戶端分得出是請求有問題還是服務失敗。
 
 | 路徑 | 錯誤在哪 |
 |---|---|
@@ -86,12 +91,15 @@ data: {"error": {"message": "CUDA out of memory...", "type": "server_error"}}
 | `GET /inference/error_details` | `{"has_error", "is_oom", "error_traceback", "process_alive"}` |
 | vLLM 啟動失敗 | 分類為 `oom` |
 
-## vLLM 啟動失敗分十一類
+## vLLM 啟動失敗分十三類
 
 ```
-oom · config · port_busy · model_not_found · cuda_mismatch · gpu_fault
-shared_library_missing · toolchain_missing · chat_template · quantization · unknown
+oom · config · port_busy · model_not_found · cuda_mismatch · gpu_fault · driver_too_old
+shared_library_missing · toolchain_missing · jit_build · chat_template · quantization · unknown
 ```
+
+`driver_too_old` 是 NVIDIA 驅動比 vLLM 的 kernel 編譯時用的 CUDA 版本還舊；
+`jit_build` 是 vLLM 第一次使用時才編譯的 kernel（FlashInfer 的 JIT）編譯失敗。
 
 **先看分類，不要直接假設是 OOM。** 詳見 [vLLM](../engines/vllm.md)。
 

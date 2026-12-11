@@ -1,7 +1,7 @@
 ---
 title: Choosing an inference engine
 summary: The trade-offs between transformers, llama.cpp, vLLM and Strata, and the behaviour they share.
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # Choosing an inference engine
@@ -11,7 +11,7 @@ updatedAt: 2026-10-29
 | | `transformers` | `llama_server` (llama.cpp) | `vllm` | `strata` |
 |---|---|---|---|---|
 | Model format | HF safetensors | **GGUF** | HF safetensors | GGUF (large MoE) |
-| Platform | All | All | **Linux** | **NVIDIA** and **Intel Arc** (no deep sleep on Intel), optional component |
+| Platform | All | All | **Linux** (NVIDIA or Intel GPU) | **NVIDIA** and **Intel Arc** (no deep sleep on Intel), optional component |
 | Runs as | Inside the backend's worker | A managed child process | A managed child process | A managed child process |
 | Concurrency | Weak (one forward at a time) | `-np` slots | **Strong** (continuous batching) | Mostly single-user |
 | Quantization | bitsandbytes int8/int4 | In the GGUF | AWQ / GPTQ / FP8 etc. | In the GGUF |
@@ -37,6 +37,7 @@ process over async HTTP. See [Service architecture](../architecture.md).
 ## What all four share
 
 **One model at a time.** Loading a different model or different settings returns `409`; unload first.
+When only the settings differ, the message names the fields that differ.
 
 **"Unload" means different things.** For transformers it ends the worker process (that is how VRAM
 comes back); for server engines it stops the child process. llama.cpp and Strata save the
@@ -46,6 +47,13 @@ conversation's KV at that point.
 uses `vllm_quantization`.
 
 **`/inference/status` fields differ by engine.** Callers must tolerate missing fields.
+
+**`gpu_indexes` chooses the GPUs, for every engine.** Give the `index` values of
+`GET /system/resources`; the backend translates them for each engine. transformers and vLLM take
+GPUs of one vendor, llama.cpp may mix vendors, Strata takes exactly one, and an empty list is
+refused (`400`). Every engine uses only the GPUs of the accelerator the backend was installed for
+(`TRUSTA_ACCEL`: NVIDIA for `cuda`, Intel for `xpu`); the per-GPU `engines` list of
+`GET /system/resources` says which engines can use each card here, and why not.
 
 ## Engine pages
 

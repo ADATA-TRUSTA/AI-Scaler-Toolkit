@@ -1,7 +1,7 @@
 ---
 title: Glossary
 summary: Terms that mean something different here than in general use, or the same word meaning different things in different places.
-updatedAt: 2026-10-29
+updatedAt: 2026-12-11
 ---
 
 # Glossary
@@ -34,7 +34,7 @@ updatedAt: 2026-10-29
 
 | Engine | Values | How it is set |
 |---|---|---|
-| transformers | `int4` / `int8` / `none` (bitsandbytes) | The `quantization` field |
+| transformers | `int4` / `int8` / `none` (bitsandbytes; `nf4` / `fp4` are accepted too) | The `quantization` field |
 | llama.cpp, Strata | In the GGUF (`Q4_K_M` etc.) | Which GGUF file you pick |
 | vLLM | AWQ / GPTQ / FP8… | The `vllm_quantization` field |
 
@@ -52,6 +52,18 @@ updatedAt: 2026-10-29
 
 No difference in meaning, just inconsistent naming: downloads use `task_id`; GGUF conversion and
 training use `job_id`.
+
+### GPU number
+
+| Where | Meaning |
+|---|---|
+| `gpu_indexes`, `gpus[].index` of `GET /system/resources` | This service's own numbering: NVIDIA cards first (nvidia-smi order), then Intel cards (torch.xpu order), then adapters only the OS reports |
+| `llama_server_device` (`--device`) | The llama-server build's own ids (`CUDA0`, `SYCL0`, `Vulkan1`): a Vulkan build numbers every adapter, NVIDIA's included, in the loader's order |
+| `gpu` in a Strata run config | nvidia-smi numbering |
+| `max_memory`, `device_map` (transformers) | The worker's own 0..n-1; with `gpu_indexes` set they are read as `/system/resources` indexes |
+
+**A number from one row is not valid in another.** `gpu_indexes` is the one to give; the backend
+translates it for each engine.
 
 ### Context length
 
@@ -73,7 +85,7 @@ Put the last two side by side to see whether a limit comes from the engine or th
 | **Phase** | A fine-grained training stage (`loading_model`, `training`, `saving`…); `status` is the coarse one |
 | **Slot** | A llama-server concurrency slot (`-np`). For text-only models, a slot's KV can be saved and restored |
 | **mmproj** | The vision projector file of a multimodal GGUF. **Without it vision simply does not work, and nothing says so** |
-| **Sleep / wake** | Release the GPU without unloading the model. vLLM drops the KV; Strata keeps the conversation |
+| **Sleep / wake** | Release the GPU without unloading the model. vLLM drops the KV; Strata keeps the conversation (its Intel build has no deep sleep) |
 | **Run config** | Strata's model description (`strata-<model>.json`), written by Strata's setup |
 
 ## Related

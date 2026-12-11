@@ -1,7 +1,7 @@
 ---
 title: 記憶體估算
-summary: 兩套估算器（HF 模型與 GGUF 模型）、GGUF 估算的 analytic 與 oracle 兩條路線、五條 GGUF 端點各回答什麼，以及從 llama.cpp 抄來的放置規則。
-updatedAt: 2026-10-29
+summary: 兩套估算器（HF 模型與 GGUF 模型）、GGUF 估算的 analytic 與 oracle 兩條路線、五條 GGUF 端點各回答什麼，從 llama.cpp 抄來的放置規則，以及估算器不涵蓋的部分（vLLM、Strata）。
+updatedAt: 2026-12-11
 ---
 
 # 記憶體估算
@@ -11,7 +11,7 @@ updatedAt: 2026-10-29
 | | HF 模型 | GGUF 模型 |
 |---|---|---|
 | 對象 | transformers 載入的模型 | llama.cpp 服務的 GGUF |
-| 端點 | `POST /inference/estimate_memory` | `POST /inference/estimate_memory/gguf` 與四個變體 |
+| 端點 | `POST /inference/estimate_memory`、`GET /inference/estimate_memory/{model_name}` | `POST /inference/estimate_memory/gguf` 與四個變體 |
 | 回答 | 大概要多少記憶體 | **哪幾層在哪個裝置、這組設定塞不塞得下** |
 
 兩者的精度完全不同。
@@ -23,6 +23,13 @@ updatedAt: 2026-10-29
 
 連不上 Hugging Face 時只探一次（2 秒），之後記住，不會每個請求都等 timeout。
 gated repo 或離線時，錯誤會告訴你提供 `HF_TOKEN` 或先下載模型。
+
+`GET /inference/estimate_memory/{model_name}` 是 HF 估算器的簡短版（`quantization`、`batch_size`、`sequence_length` 為 query 參數）。
+當 `model_name` 是本機已登錄的 GGUF 模型時，它**改從 GGUF 檔案估算**：用 llama.cpp 的預設值（`-ngl -1`、f16 KV cache），
+`sequence_length` 當作 context 長度，`quantization` 與 `batch_size` 不適用，回應帶 `estimator: "gguf"` 與 `model_path`。
+要設定 llama-server 的選項，請用下方的 `gguf`。
+
+vLLM 與 Strata 沒有估算器：GGUF 端點描述的是 llama.cpp 會用多少；`gguf/check` 在設定的引擎不是 `llama_server` 時，會在 `notes` 明說。
 
 ## GGUF 模型：兩條路線
 
@@ -51,6 +58,11 @@ compute buffer 高估 0–26%。見 [GGUF 記憶體估算的準確度](../benchm
 
 **`recommend` 回的 `llama_server_args` 可以直接貼進 `llama_server_extra_args`**——
 這是「載不起來怎麼辦」最短的解法。實測它給的參數用掉預算的 96.6–97.8%。
+
+`gguf/check` 的請求本文與 `POST /inference/load_model` 相同，並套用載入時自己的 GPU 選擇（`gpu_indexes`、預設裝置），
+所以結論針對模型實際會落在的那張卡。系統的轉接卡清單無法判定的 Vulkan 裝置 id，會透過 `llama-server --list-devices` 解析；
+仍對不上時，預算回報為未知，而不是拿另一張卡的數字。在 Intel iGPU 的 Vulkan 下，留在 CPU 的專家（`-ncmoe`）
+會計入 GPU 預算，除非 llama-server 帶 `--no-host`（與 `--no-repack`）；由系統管理的載入會自己加上這兩個旗標，手動啟動 llama-server 則要自己加。
 
 `gguf/check` 的對象不是 GGUF 時回 `400`，`detail` 是 dict 並帶 `hint`，說明這條端點只檢查 GGUF。
 每個裝置預留的空間沿用 `llama-fit-params` 的 `-fitt` 預設值。
