@@ -78,7 +78,7 @@ The API is at `http://127.0.0.1:8571`, documented at `/docs`. See [Usage → Con
 
 ### Q14. I have an NVIDIA and an Intel GPU: which one is used?
 
-NVIDIA. Setup looks for an NVIDIA GPU first and installs the CUDA build when it finds one, so a PC with an NVIDIA card and an Intel iGPU (or Arc card) uses the NVIDIA card. To use the Intel GPU instead, set the environment variable `TRUSTA_ACCEL=xpu` for your account, start the application, and use Settings → Environment → **Reinstall the environment**. ComfyUI is chosen separately: pick its card in Settings → Components.
+When only one of the two has a real card for the toolkit, that card is used. With both, **Windows** asks you which one at the first install (an older Intel part such as UHD or HD Graphics is not offered beside an NVIDIA card), remembers the answer, and keeps one environment per card: change it later in Settings → **Graphics card**. On **Linux** the Intel card is not offered beside an NVIDIA card yet, so the NVIDIA card is used; to use the Intel one instead, set the environment variable `TRUSTA_ACCEL=xpu` for your account, start the application, and use Settings → Environment → **Reinstall the environment**. A GGUF model's card is set by the model's own device setting, and ComfyUI is chosen separately: pick its card in Settings → Components.
 
 ### Q15. What should I do if fine-tuning with DeepSpeed hits offload / buffer / swapper errors?
 

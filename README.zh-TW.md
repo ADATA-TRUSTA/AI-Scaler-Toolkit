@@ -16,12 +16,25 @@ AI Scaler Toolkit 讓你在自己的電腦上，用 NVIDIA 或 Intel 的 GPU 執
 
 - 在視窗裡和模型對話，支援串流輸出；能看圖的模型也可以傳圖片
 - 從 Hugging Face 下載模型，並轉成 GGUF
-- 三種引擎：Transformers、llama.cpp，以及 vLLM（Linux）
+- 四種引擎：Transformers、llama.cpp、vLLM（Linux），以及 Strata（超大型 MoE 模型，NVIDIA 或 Intel Arc）
+- 跑得動比 GPU 還大的模型：權重、專家與 KV cache 可以放在系統記憶體或 SSD（見下方）
+- 自己選模型可以用哪幾張顯示卡，並且每張卡（NVIDIA／Intel）各有一份環境
 - OpenAI 相容的 API，在 `http://127.0.0.1:8571/v1`，讓你的其他應用程式和程式助理也能用同一個模型
 - 微調（Linux）與文件搜尋（RAG）
 - 可以幫你安裝的選用元件：Hermes Agent 與 ComfyUI
 
 資料都不會離開你的電腦。
+
+### 比 GPU 還大的模型
+
+這個工具的重點，是讓模型在「GPU 放不下它」的機器上也能跑：把系統記憶體與 SSD 當成模型可用記憶體的一部分。
+
+- **Strata**：超大型 MoE 模型的專家放在系統記憶體，GPU 只快取正在用的。在 NVIDIA 上還能**睡眠**：約一秒放掉 GPU 給別的程式（例如生圖），你的對話還在。
+- **vLLM**（Linux）：可以只把一部分權重（例如 MoE 的專家）放在系統記憶體，也可以把 KV cache 搬到系統記憶體與 SSD，長對話可以接著用，不必重算。
+- **llama.cpp**：GGUF 模型分給 GPU 與 CPU；Transformers 可以把層放在 GPU、CPU 與硬碟。
+- **微調**（Linux）：參數與優化器狀態可以卸載到系統記憶體或 NVMe（DeepSpeed ZeRO-3），小 GPU 也能用 LoRA 訓練大模型。
+
+每一種的設定與限制都不同：見 [offload 頁](wiki/zh/memory/offload.md)與[實測結果](wiki/zh/benchmarks/index.md)（每個數字都附硬體與設定）。
 
 ---
 

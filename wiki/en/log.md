@@ -2,6 +2,13 @@
 
 Newest first.
 
+## 2026-12-11 — README and settings brought up to build 0.4.0.34
+
+- README (English and Traditional Chinese): the four engines, a section on running models bigger than the GPU (Strata, vLLM, llama.cpp, fine-tuning offload), choosing cards and one environment per card.
+- Usage, FAQ Q14 and Installation: Settings → Graphics card, and which card is used when a PC has both an NVIDIA and an Intel GPU (Windows asks, Linux uses NVIDIA).
+- [Strata](engines/strata.md): the Intel package of 0.2.28-sleep.2 on an Arc B390 laptop.
+- The rest of the wiki is still written against backend 0.3.0.
+
 ## 2026-11-20 — Strata on Intel Arc, and new Strata and vLLM results
 
 - [Strata](engines/strata.md): the installer carries the package and installs it on the first load; Intel Arc (Windows and Linux) has a package too, without deep sleep; the supported GGUF list, the first-load flow and the load-time environment defaults are written down.

@@ -24,6 +24,7 @@
 | Startup | 開機／登入時自動啟動（預設開啟），讓服務隨時可供其他應用程式使用。第一次設定完成前，登入時不會做任何事 |
 | Ports | 應用程式的 port，預設 `8571`。被別的程式佔用時可以改 |
 | Network | **Let another computer use this machine's model**，以及別台電腦要用的 API key（見下） |
+| Graphics card | 列出應用程式能建立環境的顯示卡與各自的記憶體。第一份環境建給第一次安裝時選的卡；**Switch** 切到已經建好環境的卡（數秒），**Install and switch** 在旁邊另外建另一張卡的環境（要很久），**Remove** 刪除沒在用的那張卡的環境。切換會重啟服務並卸載模型。GGUF 模型跑在哪張卡由模型自己的裝置設定決定，不是由這個選擇決定 |
 | Environment | **Reinstall the environment**：移除已安裝的 Python 套件與 GPU 執行環境，再重新安裝。模型會保留。設定或載入模型失敗、重開也沒用時使用 |
 | Updates | 顯示目前版本。**Check now** 向 GitHub 查有沒有新版；**Update now** 下載、檢查、安裝，並重新開啟應用程式 |
 | Components | 選用的第三方工具，裝在你自己的帳號底下（見下） |

@@ -24,6 +24,7 @@ Only one copy runs at a time; starting it again brings the existing window forwa
 | Startup | Start automatically with Windows / when you log in (on by default), so the service is there for other applications. It does nothing at login until the first setup has been completed |
 | Ports | The application port, `8571` by default. Change it if something else uses it |
 | Network | **Let another computer use this machine's model**, and the API key other computers need (below) |
+| Graphics card | Lists the cards the application can build an environment for and how much memory each has. The first environment is built for the card chosen at first install; **Switch** changes to a card whose environment is already built (seconds), **Install and switch** builds the other one beside it (long), and **Remove** deletes the environment of a card that is not in use. Switching restarts the service and unloads the model. Which card a GGUF model runs on is decided by the model's own device setting, not by this choice |
 | Environment | **Reinstall the environment**: removes the installed Python packages and GPU runtime and sets them up again. Your models are kept. Use it when setup or a load fails in a way that a restart does not fix |
 | Updates | Shows the installed version. **Check now** asks GitHub for a newer release; **Update now** downloads it, checks it, installs it and reopens the application |
 | Components | Optional third-party tools, installed for your account (below) |

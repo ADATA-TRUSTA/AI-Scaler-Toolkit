@@ -1,7 +1,7 @@
 ---
 title: The Strata engine
 summary: Experts of a large MoE live in DRAM, hot experts are cached on the GPU; deep sleep (NVIDIA) releases the GPU in about a second and keeps the conversation. Optional; the installer carries the package, for NVIDIA and for Intel Arc.
-updatedAt: 2026-11-20
+updatedAt: 2026-12-11
 ---
 
 # The Strata engine
@@ -73,7 +73,7 @@ Measured numbers: [Strata on Intel Arc](../benchmarks/strata-intel-arc.md).
 
 > **Newer and less tested than the CUDA path.** The packages were installed and run on a laptop
 > with an integrated Arc GPU (Windows) and on a PC with a discrete Arc GPU of about 32 GB (Linux), but through Strata's own launcher; the full path
-> through AST's backend has not been run on an Intel machine yet. On Windows the backend sets
+> through AST's backend has not been run on an Intel machine yet. The Windows Intel engine of the first 0.2.28 package failed every request on an Arc B390 laptop; the 0.2.28-sleep.2 packages fix that and were run on that laptop under Windows and Linux (short and 2,600-token prompts, and the picture reader), again not through AST's backend. Other Intel cards and drivers have not been tried. On Windows the backend sets
 > `STRATA_DOORBELL_CHECK=1` for the Intel engine by default (without it the engine stays up but
 > its replies can drift).
 

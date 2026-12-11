@@ -1,7 +1,7 @@
 ---
 title: Strata 引擎
 summary: 大型 MoE 的專家放 DRAM、熱專家快取在 GPU；deep sleep（NVIDIA）約一秒放掉 GPU 並保住對話。選用元件，安裝檔帶著套件，支援 NVIDIA 與 Intel Arc。
-updatedAt: 2026-11-20
+updatedAt: 2026-12-11
 ---
 
 # Strata 引擎
@@ -63,7 +63,7 @@ Intel 引擎建成可以在**任何有 AVX2 的 x86-64 CPU** 上跑，不只是�
 實測數字：[Strata 在 Intel Arc 上](../benchmarks/strata-intel-arc.md)。
 
 > **比 CUDA 路徑新、測得少。** 套件在內顯 Arc 的筆電（Windows）與約 32 GB 的獨立 Arc 顯卡（Linux）上安裝並跑過，但走的是 Strata 自己的啟動程式；
-> 經過 AST 後端的完整路徑還沒有在 Intel 機器上跑過。Windows 上後端對 Intel 引擎預設設 `STRATA_DOORBELL_CHECK=1`
+> 經過 AST 後端的完整路徑還沒有在 Intel 機器上跑過。第一版 0.2.28 套件的 Windows Intel 引擎在 Arc B390 筆電上每個請求都失敗；0.2.28-sleep.2 套件修好了，並在那台筆電的 Windows 與 Linux 上跑過（短提示、約 2,600 token 的長提示，以及圖片讀取器），同樣沒有經過 AST 後端。其他 Intel 顯卡與驅動沒有試過。Windows 上後端對 Intel 引擎預設設 `STRATA_DOORBELL_CHECK=1`
 > （沒有它引擎不會當，但回覆可能漂掉）。
 
 ## 模型怎麼描述：run config

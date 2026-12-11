@@ -46,7 +46,7 @@
 兩個平台的第一次啟動都會先顯示設定視窗，再開啟應用程式：
 
 1. 檢查電腦（磁碟空間、視窗執行環境、GPU）
-2. 安裝對應 GPU 的 Python 套件（NVIDIA 用 CUDA、Intel 用 XPU）與 llama.cpp 執行環境。同時有 NVIDIA 與 Intel 顯卡時會用 NVIDIA；要改用 Intel 見 [FAQ Q14](faq.md#q14-同時有-nvidia-和-intel-顯卡用的是哪一張)
+2. 安裝對應 GPU 的 Python 套件（NVIDIA 用 CUDA、Intel 用 XPU）與 llama.cpp 執行環境。同時有 NVIDIA 與 Intel 顯卡時，Windows 會問你要用哪一張，Linux 用 NVIDIA；詳見 [FAQ Q14](faq.md#q14-同時有-nvidia-和-intel-顯卡用的是哪一張)
 3. 啟動服務，並下載一個小的入門模型（MiniCPM5-1B），讓模型清單不是空的
 
 大約 5-15 分鐘，網路慢會更久。如果中途中斷，再開一次應用程式即可：它會從中斷的地方繼續，只裝缺少的部分。之後啟動只要幾秒。
