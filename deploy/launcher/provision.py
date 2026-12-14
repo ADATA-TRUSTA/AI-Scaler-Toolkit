@@ -173,7 +173,10 @@ def check_disk() -> None:
         raise RuntimeError(
             f"Only {free:.1f} GB free where the environment is installed; "
             f"at least {config.MIN_FREE_DISK_GB} GB is needed "
-            "(virtual environment ~3.7 GB, GPU runtime ~2.7 GB, llama a few hundred MB)."
+            + ("(virtual environment ~3.7 GB, GPU runtime ~2.7 GB, llama a few hundred MB)."
+               if config.IS_WINDOWS else
+               "(Linux also installs vLLM: the virtual environment and the download cache "
+               "come to about 12 GB each on an Intel GPU).")
         )
 
 
