@@ -265,7 +265,7 @@ begin
   Names[1] := 'output';
   for I := 0 to 1 do
   begin
-    Src := ComfyDir + '' + Names[I];
+    Src := ComfyDir + '\' + Names[I];
     if not DirExists(Src) then
       Continue;
     if SuppressibleMsgBox(
@@ -534,8 +534,37 @@ begin
     if FreeGB < RequiredGB then
       Result := SuppressibleMsgBox(
         'Only ' + IntToStr(FreeGB) + ' GB is free on this drive.' + #13#10#13#10 +
-        'First launch downloads the GPU runtime and needs about ' +
-        IntToStr(RequiredGB) + ' GB. Continue anyway?',
+        'First launch downloads the GPU runtime and needs at least ' +
+        IntToStr(RequiredGB) + ' GB free. Continue anyway?',
+        mbConfirmation, MB_YESNO, IDYES) = IDYES;
+  end;
+end;
+
+// The install folder can be changed on the directory page, and the environment is
+// downloaded to the drive chosen there, not to the one InitializeSetup looked at. So the
+// same check is made again for the drive that was actually picked. InitializeSetup keeps
+// its own, because a silent install never shows this page.
+function NextButtonClick(CurPageID: Integer): Boolean;
+var
+  FreeBytes, TotalBytes: Int64;
+  FreeGB: Integer;
+  Drive: String;
+begin
+  Result := True;
+  if CurPageID <> wpSelectDir then
+    Exit;
+  Drive := ExtractFileDrive(WizardDirValue);
+  if Drive = '' then
+    Exit;
+  if GetSpaceOnDisk64(Drive + '\', FreeBytes, TotalBytes) then
+  begin
+    FreeGB := FreeBytes div 1073741824;
+    if FreeGB < RequiredGB then
+      Result := SuppressibleMsgBox(
+        'Only ' + IntToStr(FreeGB) + ' GB is free on ' + Drive + '.' + #13#10#13#10 +
+        'First launch downloads the GPU runtime and needs at least ' +
+        IntToStr(RequiredGB) + ' GB free.' + #13#10#13#10 +
+        'Yes: continue on this drive. No: choose another folder.',
         mbConfirmation, MB_YESNO, IDYES) = IDYES;
   end;
 end;
