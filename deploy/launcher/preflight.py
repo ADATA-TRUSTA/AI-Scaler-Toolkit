@@ -137,24 +137,27 @@ def check_accelerator() -> Check:
     if unusable:
         parts = [gpu.driver_message(d) if d.driver_too_old
                  else f"{d.name} was found but cannot be used: {d.note}" for d in unusable]
+        # The override is for people who know what it does and is written up in the FAQ;
+        # here it only sent everyone else to read about it. It goes to the log instead.
+        log.info("a card was found but cannot be used; TRUSTA_ACCEL=cuda or xpu skips this "
+                 "check, and the install will fail if the driver really is too old")
         return Check("accelerator", "GPU", ok=False, required=True, detail=" ".join(parts),
-                     remedy="TRUSTA_ACCEL=cuda (or xpu) skips this check, but the install "
-                            "will fail if the driver really is too old.")
+                     remedy="Update the graphics driver, then open AI Scaler Toolkit again.")
 
     # Name what is here, when something is. "No NVIDIA or Intel GPU" reads as "no GPU",
     # and for an AMD card that sends someone to check a driver that is working: the card
     # is fine, it is the PyTorch build that does not exist.
     amd = any(d.vendor == "amd" for d in gpu.devices())
+    log.info("no supported GPU; TRUSTA_ACCEL=cuda or xpu overrides the detection")
     return Check(
         "accelerator", "GPU", ok=False, required=True,
-        detail="an AMD GPU was found, which this build has no PyTorch for."
-               if amd else "no NVIDIA or Intel GPU was found on this machine.",
-        remedy="There is no ROCm build here -- cuda and xpu are the only torch extras -- "
-               "so TRUSTA_ACCEL would only install a torch that cannot see the card."
+        detail="An AMD GPU was found, which this version does not support."
+               if amd else "No NVIDIA or Intel GPU was found on this machine.",
+        remedy="This version supports NVIDIA and Intel graphics cards only."
                if amd else
-               "This build installs PyTorch for NVIDIA or Intel; there is no CPU-only "
-               "build. If you have one of those and it was not detected, check its "
-               "driver, or set TRUSTA_ACCEL=cuda (or xpu) to say so.",
+               "This version supports NVIDIA and Intel graphics cards only. If you have "
+               "one and it was not found, update its graphics driver and open AI Scaler "
+               "Toolkit again.",
     )
 
 
@@ -167,7 +170,7 @@ def check_vulkan() -> Check:
         found = _on_path("vulkaninfo")
     return Check("vulkan", "Vulkan runtime", ok=found, required=False,
                  detail="Used by the llama build for Intel and AMD cards.",
-                 remedy="usually installed with the graphics driver")
+                 remedy="Usually installed with the graphics driver.")
 
 
 def check_webkitgtk() -> Check:
@@ -181,7 +184,7 @@ def check_webkitgtk() -> Check:
     found = any(Path(d).glob("libwebkit2gtk-*.so*") for d in candidates if Path(d).is_dir())
     return Check("webkitgtk", "WebKitGTK", ok=found, required=True,
                  detail="Renders the application window on Linux.",
-                 remedy="install your distribution's webkit2gtk package")
+                 remedy="Install your distribution's webkit2gtk package.")
 
 
 def check_disk() -> Check:
@@ -194,7 +197,7 @@ def check_disk() -> Check:
     return Check("disk", "Free disk space", ok=free >= config.MIN_FREE_DISK_GB, required=True,
                  detail=f"{free:.1f} GB available on {root.anchor or root}, "
                         f"{config.MIN_FREE_DISK_GB} GB needed for setup.",
-                 remedy="free up space and start again")
+                 remedy="Free up space and start again.")
 
 
 def check_path_length() -> Check:
@@ -204,8 +207,8 @@ def check_path_length() -> Check:
     used = len(str(root / "strata"))
     return Check("path-length", "Install path length", ok=used <= budget, required=False,
                  detail=f"{used} of {budget} characters used by {root / 'strata'}.",
-                 remedy="reinstall into a shorter path; Strata cannot be set up from here, "
-                        "though everything else works")
+                 remedy="Reinstall into a shorter path. Strata cannot be set up from here, "
+                        "though everything else works.")
 
 
 CHECKS = (

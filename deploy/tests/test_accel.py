@@ -248,7 +248,7 @@ def test_preflight_refuses_an_amd_only_machine_and_says_why(store, monkeypatch):
 def test_preflight_refuses_a_machine_with_no_gpu(store, monkeypatch):
     cards(monkeypatch)
     check = preflight.check_accelerator()
-    assert not check.ok and "no NVIDIA or Intel GPU" in check.detail
+    assert not check.ok and "No NVIDIA or Intel GPU" in check.detail
 
 
 def test_preflight_honours_the_override_with_no_probe(store, monkeypatch):

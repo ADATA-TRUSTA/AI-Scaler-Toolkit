@@ -1475,7 +1475,8 @@ class Launcher:
             if not result.ok:
                 raise RuntimeError(
                     "Could not remove " + ", ".join(result.failed) +
-                    ". Something is still using it -- close the application and try again."
+                    ". Something is still using it -- choose Quit from the tray icon, open AI Scaler "
+                    "Toolkit again and retry."
                 )
 
             if kept_accel:
@@ -1582,7 +1583,7 @@ class Launcher:
 
     # ------------------------------------------------------------- first run
 
-    def _install_missing(self, report: preflight.Report) -> preflight.Report:
+    def _install_missing(self, report: preflight.Report) -> tuple[preflight.Report, list[str]]:
         """Install the prerequisites setup itself needs, then check again.
 
         These are ours to fix: without them setup cannot run at all, and telling
@@ -1593,40 +1594,51 @@ class Launcher:
         fixable = [c for c in report.blocking if remedy.can_fix(c.fixer)]
         unfixable = [c for c in report.blocking if not remedy.can_fix(c.fixer)]
         if not fixable:
-            return report
+            return report, []
 
         if unfixable:
             # No point spending minutes on downloads when something else will stop us
             # anyway.
             log.info("not attempting repairs: %s cannot be fixed from here",
                      ", ".join(c.label for c in unfixable))
-            return report
+            return report, []
 
+        # Returned beside the report so a failure can say the install was tried and did
+        # not work, instead of only naming what is missing.
+        attempted: list[str] = []
         for check in fixable:
             log.info("installing missing prerequisite: %s", check.label)
             self._set_step(f"Installing {check.label}", None, "one-time, needed by setup", 0)
+            attempted.append(check.label)
             if not remedy.apply(check.fixer):
                 log.warning("could not install %s", check.label)
 
         log.info("re-running preflight after the repairs")
-        return preflight.run()
+        return preflight.run(), attempted
 
-    def _report_blocking(self, report: preflight.Report) -> None:
-        lines = ["This machine is missing something setup needs:", ""]
+    def _report_blocking(self, report: preflight.Report, attempted: list[str]) -> None:
+        lines = []
+        if attempted:
+            # Said first: someone who sees only "WebView2 is missing" does not know the
+            # installer already tried, and would try the same thing again.
+            lines.append("Setup tried to install " + ", ".join(attempted) +
+                         " and it did not work. Check the internet connection and open "
+                         "AI Scaler Toolkit again, or install it yourself:")
+        else:
+            lines.append("Setup cannot go on until this is dealt with:")
+        lines.append("")
         for check in report.blocking:
             lines.append(f"  - {check.label}: {check.detail}")
             if check.remedy:
                 lines.append(f"      {check.remedy}")
 
-        # Nothing we can install our way out of means the window is the end of the
-        # road, so it offers a way to close and closing exits. The alternative -- the
-        # window vanishing by itself once the message is shown -- is indistinguishable
-        # from a crash, which is the failure this whole screen exists to avoid.
-        self._unsupported = not any(remedy.can_fix(c.fixer) for c in report.blocking)
-        self._js(
-            f"window.showError({_js_string(chr(10).join(lines))}, "
-            f"{'true' if self._unsupported else 'false'})"
-        )
+        # Whatever is still blocking after the repairs is the end of the road, so the
+        # window offers a way to close and closing exits. This used to depend on whether
+        # a fixer existed, which left a failed WebView2 install with an error and no
+        # button; the window vanishing by itself would be indistinguishable from a crash,
+        # which is the failure this whole screen exists to avoid.
+        self._present_failure("This machine is missing something setup needs",
+                              "\n".join(lines), can_open_log=True)
 
     def _present_failure(self, title: str, message: str, log_text: str = "",
                          can_open_log: bool = False) -> None:
@@ -1731,9 +1743,11 @@ class Launcher:
             log.info("bootstrap: preflight")
             report = preflight.run()
             if not report.ok:
-                report = self._install_missing(report)
+                report, attempted = self._install_missing(report)
+            else:
+                attempted = []
             if not report.ok:
-                self._report_blocking(report)
+                self._report_blocking(report, attempted)
                 return
 
             provisioned = provision.is_provisioned()
