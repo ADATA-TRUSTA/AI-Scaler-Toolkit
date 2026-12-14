@@ -1,21 +1,11 @@
 {
-  "generated_at": "2026-12-13T13:19:16.139Z",
+  "generated_at": "2026-12-14T13:56:48.392Z",
   "repository": "ADATA-TRUSTA/AI-Scaler-Toolkit",
   "traffic": {
     "views": {
-      "count": 60,
-      "uniques": 24,
+      "count": 57,
+      "uniques": 21,
       "views": [
-        {
-          "timestamp": "2026-11-28T00:00:00Z",
-          "count": 2,
-          "uniques": 2
-        },
-        {
-          "timestamp": "2026-11-29T00:00:00Z",
-          "count": 1,
-          "uniques": 1
-        },
         {
           "timestamp": "2026-11-30T00:00:00Z",
           "count": 10,
@@ -75,23 +65,23 @@
           "timestamp": "2026-12-11T00:00:00Z",
           "count": 6,
           "uniques": 3
+        },
+        {
+          "timestamp": "2026-12-12T00:00:00Z",
+          "count": 0,
+          "uniques": 0
+        },
+        {
+          "timestamp": "2026-12-13T00:00:00Z",
+          "count": 0,
+          "uniques": 0
         }
       ]
     },
     "clones": {
-      "count": 364,
-      "uniques": 163,
+      "count": 404,
+      "uniques": 182,
       "clones": [
-        {
-          "timestamp": "2026-11-28T00:00:00Z",
-          "count": 9,
-          "uniques": 6
-        },
-        {
-          "timestamp": "2026-11-29T00:00:00Z",
-          "count": 18,
-          "uniques": 12
-        },
         {
           "timestamp": "2026-11-30T00:00:00Z",
           "count": 82,
@@ -151,15 +141,61 @@
           "timestamp": "2026-12-11T00:00:00Z",
           "count": 4,
           "uniques": 4
+        },
+        {
+          "timestamp": "2026-12-12T00:00:00Z",
+          "count": 32,
+          "uniques": 20
+        },
+        {
+          "timestamp": "2026-12-13T00:00:00Z",
+          "count": 35,
+          "uniques": 18
         }
       ]
     }
   },
   "releases": {
-    "release_count": 7,
-    "asset_count": 14,
-    "total_asset_downloads": 49,
+    "release_count": 8,
+    "asset_count": 16,
+    "total_asset_downloads": 52,
     "items": [
+      {
+        "id": 481042887,
+        "name": "v0.4.0",
+        "tag_name": "v0.4.0",
+        "draft": false,
+        "prerelease": false,
+        "created_at": "2026-12-14T02:54:17Z",
+        "published_at": "2026-12-14T03:03:14Z",
+        "html_url": "https://github.com/ADATA-TRUSTA/AI-Scaler-Toolkit/releases/tag/v0.4.0",
+        "assets": [
+          {
+            "name": "AIScalerToolkit-0.4.0-x64-Setup.exe",
+            "label": "",
+            "content_type": "application/x-msdownload",
+            "size": 319725984,
+            "state": "uploaded",
+            "download_count": 2,
+            "created_at": "2026-12-14T02:54:29Z",
+            "updated_at": "2026-12-14T03:00:39Z",
+            "browser_download_url": "https://github.com/ADATA-TRUSTA/AI-Scaler-Toolkit/releases/download/v0.4.0/AIScalerToolkit-0.4.0-x64-Setup.exe"
+          },
+          {
+            "name": "AIScalerToolkit-0.4.0-x86_64.AppImage",
+            "label": "",
+            "content_type": "application/octet-stream",
+            "size": 599501304,
+            "state": "uploaded",
+            "download_count": 1,
+            "created_at": "2026-12-14T02:54:29Z",
+            "updated_at": "2026-12-14T03:03:13Z",
+            "browser_download_url": "https://github.com/ADATA-TRUSTA/AI-Scaler-Toolkit/releases/download/v0.4.0/AIScalerToolkit-0.4.0-x86_64.AppImage"
+          }
+        ],
+        "asset_count": 2,
+        "total_asset_downloads": 3
+      },
       {
         "id": 456395182,
         "name": "v0.3.0",
