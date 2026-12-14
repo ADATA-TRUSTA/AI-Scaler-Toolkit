@@ -17,6 +17,13 @@
   #define AppVersion "0.0.0"
 #endif
 
+; Free space the first launch needs, in GB. The release build passes the launcher's own
+; MIN_FREE_DISK_GB_WINDOWS so the two cannot disagree; this default is for a developer
+; compiling the script by hand.
+#ifndef RequiredGB
+  #define RequiredGB 10
+#endif
+
 #define AppName "AI Scaler Toolkit"
 #define AppId "AIScalerToolkit"
 #define Publisher "ADATA"
@@ -408,7 +415,7 @@ begin
 end;
 
 const
-  RequiredGB = 10;
+  RequiredGB = {#RequiredGB};
   UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{8B1C5E42-3D7A-4C19-9F2B-6A5E4D3C1B70}_is1';
 
 var

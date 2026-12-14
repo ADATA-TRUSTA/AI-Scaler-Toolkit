@@ -190,7 +190,7 @@
     </div>
 
     <p class="note" id="note" hidden>You can leave this running. Setup usually takes
-      5 to 25 minutes, depending on your connection speed.</p>
+      <span id="estimate">a while, depending on your connection speed</span>.</p>
   </div>
 
   <div id="ask">
@@ -332,6 +332,12 @@
 
   document.getElementById("close-app").onclick = function () { hostCall("close_unsupported"); };
   document.getElementById("open-log").onclick = function () { hostCall("open_log"); };
+
+  // The wording comes from the launcher, which is the one place that says how long setup
+  // takes; the settings page reads the same figure.
+  window.setEstimate = function (text) {
+    if (text) { document.getElementById("estimate").textContent = text; }
+  };
 
   window.setPhases = function (items) {
     // Being given steps is what makes this a setup screen rather than a splash.

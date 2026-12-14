@@ -42,7 +42,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import applog, comfyui, config, shortcuts
+from . import accel, applog, comfyui, config, shortcuts
 
 log = applog.get("components")
 
@@ -51,7 +51,8 @@ HERMES_SH = "https://hermes-agent.nousresearch.com/install.sh"
 HERMES_PAGE = "https://github.com/nousresearch/hermes-agent"
 
 _MAX_LINES = 400
-_INSTALL_TIMEOUT = 3600
+# TRUSTA_COMPONENT_TIMEOUT_SECONDS for a slow link or a proxy.
+_INSTALL_TIMEOUT = config.env_seconds("TRUSTA_COMPONENT_TIMEOUT_SECONDS", 3600)
 
 # How long a component gets to fail before it is called started. An application that is
 # going to refuse -- a missing library, a broken install -- says so and exits at once;
@@ -259,7 +260,7 @@ def _stream(command: list[str], out: Progress, log_name: str,
                             out.line(text)
                     break
                 if time.monotonic() > deadline:
-                    out.note(f"Giving up after {_INSTALL_TIMEOUT // 60} minutes.")
+                    out.note(f"Giving up after {int(_INSTALL_TIMEOUT // 60)} minutes.")
                     process.kill()
                     break
                 time.sleep(0.3)
@@ -928,7 +929,8 @@ CATALOGUE: tuple[Component, ...] = (
                     "its own and opened in the browser.",
         note="Pick the card ComfyUI uses; the image and video skills start it there "
              "when they need it. Each kind of card gets its own PyTorch, downloaded the "
-             "first time it is chosen: about 2.3 GB for NVIDIA, 1.8 GB for Intel.",
+             "first time it is chosen: about "
+             f"{accel.DOWNLOAD_GB['cuda']} GB for NVIDIA, {accel.DOWNLOAD_GB['xpu']} GB for Intel.",
         page=comfyui.PAGE,
         detect=comfyui.detect,
         install=install_comfyui,

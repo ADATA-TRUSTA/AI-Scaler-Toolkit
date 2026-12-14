@@ -41,7 +41,8 @@ log = applog.get("remedy")
 # than pinning one that will be stale by the time anyone runs it.
 WEBVIEW2_URL = "https://go.microsoft.com/fwlink/p/?LinkId=2124703"
 
-_TIMEOUT = 900
+# TRUSTA_PREREQ_TIMEOUT_SECONDS for a slow link or a proxy.
+_TIMEOUT = config.env_seconds("TRUSTA_PREREQ_TIMEOUT_SECONDS", 900)
 
 
 def _run(command: list[str], what: str) -> bool:

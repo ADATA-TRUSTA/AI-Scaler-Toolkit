@@ -75,7 +75,8 @@ WEIGHTS = Starter(
 )
 
 # How long the window waits before opening anyway. The download carries on without it.
-_WAIT_LIMIT_SECONDS = 15 * 60
+# TRUSTA_STARTER_WAIT_SECONDS lengthens it for a slow link; the download carries on either way.
+_WAIT_LIMIT_SECONDS = config.env_seconds("TRUSTA_STARTER_WAIT_SECONDS", 15 * 60)
 _POLL_SECONDS = 2.0
 _HTTP_TIMEOUT = 15
 _TERMINAL = ("completed", "failed", "cancelled")

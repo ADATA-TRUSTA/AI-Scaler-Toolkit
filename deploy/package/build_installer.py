@@ -24,6 +24,11 @@ from pathlib import Path
 DEPLOY_DIR = Path(__file__).resolve().parents[1]
 REPO_ROOT = DEPLOY_DIR.parent
 
+# The launcher's own figures, so the installer's free-space question and the launcher's
+# agree by construction. config imports only the standard library.
+sys.path.insert(0, str(DEPLOY_DIR))
+from launcher import config  # noqa: E402
+
 # Where the Inno Setup installer puts the compiler, per-machine then per-user. Neither
 # is on PATH.
 CANDIDATES = (
@@ -81,6 +86,7 @@ def compile_installer(iscc: Path, script: Path, payload: Path, version: str, out
         str(iscc),
         f"/DPayloadDir={payload}",
         f"/DAppVersion={version}",
+        f"/DRequiredGB={config.MIN_FREE_DISK_GB_WINDOWS}",
         f"/O{out_dir}",
     ]
     if sign_command:

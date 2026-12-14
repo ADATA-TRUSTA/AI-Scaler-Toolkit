@@ -385,8 +385,8 @@
           PyTorch engines, with the llama runtime that goes with it. ComfyUI is set up
           separately, in Components.</div>
         <div class="hint" style="margin-top: 8px">Each card keeps its own environment. Switching
-          to one that is installed takes seconds. One that is not is installed first, about
-          ten minutes and a few gigabytes, and the one in use is left alone, so an install that
+          to one that is installed takes seconds. One that is not is installed first, which takes
+          <span class="setup-estimate">a while</span> and a few gigabytes, and the one in use is left alone, so an install that
           fails costs nothing. Your downloaded models are kept.</div>
         <div class="devices" id="accel-options"></div>
         <div class="control" style="margin-top:12px">
@@ -399,7 +399,7 @@
         <div>
           <div class="label">Reinstall the environment</div>
           <div class="hint">Removes the Python environment and GPU runtime and installs
-            them again — about ten minutes. Use this if the application starts but the
+            them again — <span class="setup-estimate">a while</span>. Use this if the application starts but the
             backend will not. Your downloaded models are kept.</div>
         </div>
         <div class="control">
@@ -573,6 +573,12 @@
     // The Network block is on this tab, which is the one the window opens on.
     refreshNetwork();
     api.get_state().then(function (s) {
+      if (s.setup_estimate) {
+        setupEstimate = s.setup_estimate;
+        Array.prototype.forEach.call(document.querySelectorAll(".setup-estimate"), function (n) {
+          n.textContent = s.setup_estimate;
+        });
+      }
       el("autostart").checked = s.autostart;
       el("port").value = s.service_port;
       el("version").textContent = "Installed version " + (displayVersion(s.installed_version) || "unknown");
@@ -646,6 +652,9 @@
     });
 
     // ----------------------------------------------------------- graphics card
+    // How long a download of the environment is said to take. The launcher owns the
+    // wording (config.SETUP_TIME_ESTIMATE); this is what shows until get_state answers.
+    var setupEstimate = "a while, depending on your connection speed";
     var accelPicked = "";
     var accelState = null;     // what accelerator_state last said
     var accelSizes = null;     // bytes per installed environment, once they have been counted
@@ -732,7 +741,7 @@
         title: "Remove the " + o.label + " environment?",
         lines: ["Frees " + size + ".",
                 "Your downloaded models are not touched.",
-                "Using " + o.label + " again means installing it again, about ten minutes."],
+                "Using " + o.label + " again means installing it again, which takes " + setupEstimate + "."],
         confirm: "Remove", danger: true
       }).then(function (yes) {
         if (!yes) { return; }
@@ -759,7 +768,7 @@
                       "The service restarts, so a model that is loaded has to be loaded again."],
               confirm: "Switch" }
           : { title: "Install " + o.label + " and switch to it?",
-              lines: ["Downloads about " + o.download_gb + " GB and takes about ten minutes.",
+              lines: ["Downloads about " + o.download_gb + " GB and takes " + setupEstimate + ".",
                       "The current setup is left as it is: if the install does not finish, you are " +
                         "back where you started.",
                       "When it is done the service restarts, so a model that is loaded has to be " +
@@ -782,13 +791,13 @@
     }).catch(function () { /* the block stays hidden; the rest of the page does not need it */ });
 
     el("repair").addEventListener("click", function (e) {
-      // Confirmed, because it throws away several gigabytes that take ten minutes to
+      // Confirmed, because it throws away several gigabytes that take minutes to
       // fetch again, and the button sits one click from things that are harmless.
       var button = e.currentTarget || e.target;
       confirmDialog({
         title: "Reinstall the environment?",
         lines: ["Removes the Python environment and the GPU runtime, then installs them again.",
-                "Takes about ten minutes.",
+                "Takes " + setupEstimate + ".",
                 "Your downloaded models are kept."],
         confirm: "Reinstall", danger: true
       }).then(function (yes) {

@@ -32,7 +32,34 @@ VLLM_PORT = 5000
 # llama binaries. Checked before starting rather than discovered halfway through. Linux also
 # installs vLLM, and there the venv and the download cache each measured about 12 GB on an Intel
 # GPU (a first launch on 2026-12-14: 12.3 GB and 12.7 GB), so it asks for 25.
-MIN_FREE_DISK_GB = 10 if IS_WINDOWS else 25
+#
+# Two names, one per platform, because the Windows installer is built from them on any
+# machine (deploy/package/build_installer.py passes the Windows one to Inno Setup) and
+# must not depend on which OS ran the build. Everything else asks MIN_FREE_DISK_GB.
+MIN_FREE_DISK_GB_WINDOWS = 10
+MIN_FREE_DISK_GB_LINUX = 25
+MIN_FREE_DISK_GB = MIN_FREE_DISK_GB_WINDOWS if IS_WINDOWS else MIN_FREE_DISK_GB_LINUX
+
+def env_seconds(name: str, default: float) -> float:
+    """A duration the user may override from the environment, or the default.
+
+    For the waits that a slow link or a proxy can make too short. A value that is not a
+    positive number is ignored rather than trusted: a typo must not turn a timeout into
+    zero and fail every download at once.
+    """
+    raw = os.environ.get(name, "").strip()
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+# What a first setup, or a reinstall of the environment, is said to take. One wording for
+# every screen that gives it: the setup window and the settings page used to disagree
+# ("five to ten minutes" against "about ten minutes"), and a slow link takes far longer than
+# either. Measured: 100 Mbps about 6.5 minutes, about 25 Mbps about 23.
+SETUP_TIME_ESTIMATE = "5 to 25 minutes, depending on your connection speed"
 
 # Strata's own tree goes about 130 characters below its folder, and Windows stops at 260
 # unless long paths are on for the whole machine, so install_strata refuses a folder

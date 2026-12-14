@@ -475,6 +475,7 @@ class SettingsApi:
             "autostart": autostart.is_enabled(),
             "service_port": stored["service_port"],
             "installed_version": config.app_version(),
+            "setup_estimate": config.SETUP_TIME_ESTIMATE,
             "updated_from": self._take_updated_from(),
             "accelerator": stored["accelerator"],
             "last_setup": stored["last_setup"],
@@ -1577,6 +1578,7 @@ class Launcher:
         log.info("bootstrap: %d steps apply here (%s)", len(items),
                  ", ".join(item["key"] for item in items))
         self._js(f"window.setPhases({_js_json(items)})")
+        self._js(f"window.setEstimate({_js_string(config.SETUP_TIME_ESTIMATE)})")
 
     def _report_progress(self, update: progress.Progress) -> None:
         self._set_step(update.label, update.fraction, update.detail, update.elapsed)
