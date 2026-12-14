@@ -162,3 +162,15 @@ The application needs an NVIDIA driver 580 or newer, or, for an Intel GPU on Win
 In Settings → Updates the same check runs before an update is downloaded. It says so and downloads nothing; **Update anyway** carries on. The newer release can ask for more than the one you run, and that is not known until it is installed.
 
 On Linux, NVIDIA drivers 580 to 594 work for everything except vLLM, which needs 595 or newer: loading a vLLM model is refused until the driver is updated. Setting `TRUSTA_ACCEL` skips the check, but the install then fails if the driver really is too old.
+
+### Q18. My connection is slow and a download or install gave up part-way
+
+First-time setup downloads several gigabytes, and on a slow link or behind a company proxy three of the waits can be too short. Each can be lengthened with an environment variable (seconds; it must be a positive number or it is ignored). Set it, then start the application again:
+
+| Variable | What it controls | Default |
+|---|---|---|
+| `TRUSTA_STARTER_WAIT_SECONDS` | How long, after setup, the interface waits for the starter model before opening anyway; the download carries on in the background | 900 |
+| `TRUSTA_PREREQ_TIMEOUT_SECONDS` | The download and install of a prerequisite (for example the WebView2 runtime) | 900 |
+| `TRUSTA_COMPONENT_TIMEOUT_SECONDS` | Each component install in Settings → Components | 3600 |
+
+First-time setup itself has no time limit; the progress page estimates 5 to 25 minutes, depending on connection speed.
