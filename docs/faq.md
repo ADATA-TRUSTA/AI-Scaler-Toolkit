@@ -154,3 +154,11 @@ Strata 是給超大 MoE 模型用的選用引擎：專家放在系統記憶體�
 - **NVIDIA**：支援，並有 *deep sleep*：約一秒放掉 GPU 給別的程式（例如生圖），你的對話還在。
 - **Intel Arc**（Windows 或 Linux）：支援，但**沒有 deep sleep**：`POST /inference/sleep` 會回 409。Arc 內顯上的速度見 [Strata 在 Intel Arc 上](../wiki/zh/benchmarks/strata-intel-arc.md)。這條路比較新，測得比較少。
 - 其他顯卡：不提供 Strata 引擎。
+
+### Q17. 設定時提示顯示卡驅動太舊
+
+應用程式需要 NVIDIA 驅動 580 以上；Windows 上的 Intel GPU 需要驅動 32.0.101.8801 以上。找到顯示卡但驅動較舊時，設定會在下載任何東西之前停下來，並寫出顯示卡名稱、偵測到的驅動版本與需要的版本。請更新驅動（NVIDIA：nvidia.com/drivers；Intel：Intel Driver & Support Assistant，或電腦廠商的支援頁面），重新開機後再啟動應用程式。
+
+在 Settings → Updates，下載更新之前會做同樣的檢查：只顯示提示、不下載任何東西；按 **Update anyway** 才會繼續。新版本要求的驅動可能比你正在跑的這一版更高，這要安裝之後才知道。
+
+在 Linux 上，NVIDIA 驅動 580 到 594 除了 vLLM 以外都能用；vLLM 需要 595 以上，驅動更新之前載入 vLLM 模型會被拒絕。設定 `TRUSTA_ACCEL` 會跳過這個檢查，但驅動真的太舊時安裝仍會失敗。

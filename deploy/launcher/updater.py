@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import applog, browser, config, github, state
+from . import applog, browser, config, github, gpu, state
 
 log = applog.get("updater")
 
@@ -37,6 +37,22 @@ class UpdateStatus:
     asset_url: str | None = None
     asset_name: str | None = None
     asset_sha256: str | None = None
+
+
+def driver_warning() -> str | None:
+    """Why this machine's graphics driver should be updated before the application is.
+
+    Read from the cards of the build that is installed: a card for the other build is not
+    what the update restarts into. None when every driver is new enough, or nothing is known.
+    The newer release may ask for more than this one does, which is not knowable from here;
+    this only speaks for the floor the running copy has.
+    """
+    installed = state.get("accelerator")
+    old = gpu.driver_too_old_devices(backend=installed if installed in ("cuda", "xpu") else None)
+    if not old:
+        return None
+    return " ".join(gpu.driver_message(d) for d in old) + (
+        " Updating the application does not change this.")
 
 
 def asset_suffix() -> str:

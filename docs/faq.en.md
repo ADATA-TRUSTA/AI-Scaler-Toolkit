@@ -154,3 +154,11 @@ Strata is an optional engine for very large MoE models: the experts stay in syst
 - **NVIDIA**: supported, with *deep sleep*: the GPU is released in about a second for another program (for example image generation) and your conversation is kept.
 - **Intel Arc** (Windows or Linux): supported, **without deep sleep**: `POST /inference/sleep` answers 409. Speed on an integrated Arc GPU is in [Strata on Intel Arc](../wiki/en/benchmarks/strata-intel-arc.md). This path is newer and has seen less testing.
 - Other GPUs: the Strata engine is not offered.
+
+### Q17. Setup says my graphics driver is too old
+
+The application needs an NVIDIA driver 580 or newer, or, for an Intel GPU on Windows, driver 32.0.101.8801 or newer. When the card is found but its driver is older, setup stops before it downloads anything and names the card, the driver version it found and the version it needs. Update the driver (NVIDIA: nvidia.com/drivers; Intel: Intel Driver & Support Assistant, or your PC maker's support page), restart the PC and start the application again.
+
+In Settings → Updates the same check runs before an update is downloaded. It says so and downloads nothing; **Update anyway** carries on. The newer release can ask for more than the one you run, and that is not known until it is installed.
+
+On Linux, NVIDIA drivers 580 to 594 work for everything except vLLM, which needs 595 or newer: loading a vLLM model is refused until the driver is updated. Setting `TRUSTA_ACCEL` skips the check, but the install then fails if the driver really is too old.

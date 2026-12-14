@@ -618,8 +618,11 @@ class SettingsApi:
         if self._update:
             updater.open_release_page(self._update)
 
-    def install_update(self) -> dict[str, Any]:
+    def install_update(self, ignore_driver: bool = False) -> dict[str, Any]:
         """Download the newer release, verify it, and restart into it. Runs in the background.
+
+        An old graphics driver is said first, once: the page offers "Update anyway", which
+        comes back here with ignore_driver set. Nothing is installed until then.
 
         The page polls update_progress. The application quits itself once the update
         is handed over; the helper that applies it reopens the new version.
@@ -629,6 +632,10 @@ class SettingsApi:
             return {"ok": False, "error": "no newer version to install; check again first"}
         if self._install.get("phase") in ("downloading", "verifying", "restarting"):
             return {"ok": True}
+        if not ignore_driver:
+            warning = updater.driver_warning()
+            if warning:
+                return {"ok": False, "driver": True, "error": warning}
         self._install = {"phase": "downloading", "done": 0, "total": 0, "error": None}
 
         def on_bytes(done: int, total: int) -> None:

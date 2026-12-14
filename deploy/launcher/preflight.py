@@ -119,8 +119,27 @@ def check_accelerator() -> Check:
         option = next(o for o in resolution.options if o.accel == resolution.accel)
         how = {"chosen": "as chosen", "only": "the one found",
                "legacy": "the only one found"}[resolution.source]
-        return Check("accelerator", "GPU", ok=True, required=True,
-                     detail=f"{option.card}, so the {option.label} build ({how}).")
+        detail = f"{option.card}, so the {option.label} build ({how})."
+        # Say what is left out and why, so a card that is there but not used does not look like
+        # one that was missed. These do not stop the install: the build above has a card.
+        for device in gpu.driver_too_old_devices():
+            detail += (f" {device.name} is not used: its driver ({device.driver}) is below "
+                       f"{gpu.driver_floor(device)}.")
+        for device in option.devices:
+            if device.note:
+                detail += f" {device.note}"
+        return Check("accelerator", "GPU", ok=True, required=True, detail=detail)
+
+    # A card that is there and cannot be used says why, in its own words: an old driver names the
+    # version it needs and where to get it. "No GPU was found" sent people to check a card that
+    # was fine, and an update of the driver is the one thing that fixes this.
+    unusable = [d for d in gpu.devices() if d.vendor in ("nvidia", "intel") and not d.usable]
+    if unusable:
+        parts = [gpu.driver_message(d) if d.driver_too_old
+                 else f"{d.name} was found but cannot be used: {d.note}" for d in unusable]
+        return Check("accelerator", "GPU", ok=False, required=True, detail=" ".join(parts),
+                     remedy="TRUSTA_ACCEL=cuda (or xpu) skips this check, but the install "
+                            "will fail if the driver really is too old.")
 
     # Name what is here, when something is. "No NVIDIA or Intel GPU" reads as "no GPU",
     # and for an AMD card that sends someone to check a driver that is working: the card

@@ -836,17 +836,28 @@
       });
     });
 
-    el("install-update").addEventListener("click", function (e) {
-      var button = e.target;
+    function installUpdate(ignoreDriver) {
+      var button = el("install-update");
       var hint = el("update-hint");
       button.disabled = true;
       el("check-update").disabled = true;
       hint.textContent = "Downloading…";
-      api.install_update().then(function (r) {
+      api.install_update(!!ignoreDriver).then(function (r) {
         if (!r.ok) {
-          hint.textContent = "Could not update: " + r.error;
           button.disabled = false;
           el("check-update").disabled = false;
+          if (r.driver) {
+            // Not a failure: the graphics driver is older than this build asks for. Said before
+            // anything downloads, with a way past it for someone who knows better.
+            hint.textContent = r.error + " ";
+            var anyway = document.createElement("a");
+            anyway.href = "#";
+            anyway.textContent = "Update anyway";
+            anyway.addEventListener("click", function (ev) { ev.preventDefault(); installUpdate(true); });
+            hint.appendChild(anyway);
+          } else {
+            hint.textContent = "Could not update: " + r.error;
+          }
           return;
         }
         var timer = setInterval(function () {
@@ -873,7 +884,9 @@
           });
         }, 500);
       });
-    });
+    }
+
+    el("install-update").addEventListener("click", function () { installUpdate(false); });
 
     // ------------------------------------------------------------- components
     var poller = null;

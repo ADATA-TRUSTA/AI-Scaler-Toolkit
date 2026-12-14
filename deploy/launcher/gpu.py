@@ -26,6 +26,10 @@ from . import config
 
 # CUDA 13 wheels need an R580 driver or newer.
 NVIDIA_MIN_DRIVER = 580
+# vLLM's CUDA 13.2 build needs R595. It runs on Linux only, so this only matters there: an R580
+# to R594 driver installs and runs everything else, and the backend refuses a vLLM load with
+# driver_too_old (vllm_error_classifier.py).
+NVIDIA_VLLM_MIN_DRIVER = 595
 # The +xpu wheels bundle the oneAPI runtime, which needs this Intel driver or newer on
 # Windows. backend/pyproject.toml records the same floor for its xpu extra, and says it is
 # unchanged between PyTorch 2.13 and 2.14, which is what ComfyUI's XPU build now installs.
@@ -47,6 +51,7 @@ class Device:
     driver: str
     usable: bool
     note: str           # why it cannot be used, or what to know before using it
+    driver_too_old: bool = False    # the driver is there and below this build's floor
 
 
 def _run(command: list[str], timeout: float = 15) -> str | None:
@@ -85,12 +90,14 @@ def _nvidia_devices() -> list[Device]:
         except ValueError:
             major = 0
         usable = major >= NVIDIA_MIN_DRIVER
+        note = "" if usable else f"Driver {driver} is too old; this needs {NVIDIA_MIN_DRIVER} or newer."
+        if usable and not config.IS_WINDOWS and major < NVIDIA_VLLM_MIN_DRIVER:
+            note = (f"Driver {driver} runs everything except vLLM, which needs {NVIDIA_VLLM_MIN_DRIVER} "
+                    "or newer: a vLLM model will be refused until the driver is updated.")
         devices.append(Device(
             id=f"cuda:{index}", backend="cuda", vendor="nvidia", name=name, index=index,
             memory_mb=int(memory) if memory.isdigit() else None, driver=driver,
-            usable=usable,
-            note="" if usable else f"Driver {driver} is too old; this needs "
-                                   f"{NVIDIA_MIN_DRIVER} or newer.",
+            usable=usable, note=note, driver_too_old=not usable and major > 0,
         ))
     return devices
 
@@ -242,11 +249,12 @@ def detect_devices() -> list[Device]:
                                        "missing or broken. Install the driver from NVIDIA."))
         elif vendor == "intel":
             usable, note = _intel_note(driver)
+            too_old = not usable
             if usable and not config.IS_WINDOWS and not _level_zero_present():
                 usable, note = False, _LEVEL_ZERO_MISSING
             devices.append(Device(id=f"xpu:{index}", backend="xpu", vendor="intel",
                                   name=name, index=index, memory_mb=None, driver=driver,
-                                  usable=usable, note=note))
+                                  usable=usable, note=note, driver_too_old=too_old))
         else:
             devices.append(Device(id=f"amd:{index}", backend="", vendor="amd", name=name,
                                   index=index, memory_mb=None, driver=driver, usable=False,
@@ -266,6 +274,44 @@ def detect_devices() -> list[Device]:
                           note="Very slow — minutes per image, and video is out of reach. "
                                "For testing only."))
     return devices
+
+
+# Where to get a newer driver, said in words a person can act on. No deep links: vendors move them.
+_DRIVER_SOURCE = {
+    "nvidia": "Download the current driver from NVIDIA (nvidia.com/drivers)",
+    "intel": "Install the current driver with Intel Driver & Support Assistant, or from your PC "
+             "maker's support page",
+}
+
+
+def driver_floor(device: Device) -> str:
+    if device.vendor == "intel":
+        return ".".join(str(p) for p in INTEL_MIN_DRIVER)
+    return str(NVIDIA_MIN_DRIVER)
+
+
+def driver_message(device: Device) -> str:
+    """What to tell someone whose card is found but whose driver is too old to use.
+
+    Names the card, the version that is installed and the one that is needed, then says what to
+    do. "No GPU was found" was the answer before, which sent people to check a card that was
+    fine.
+    """
+    source = _DRIVER_SOURCE.get(device.vendor, "Update the graphics driver")
+    return (f"{device.name} was found, but its driver ({device.driver or 'unknown version'}) is "
+            f"too old: this build needs {driver_floor(device)} or newer. {source}, restart the "
+            f"PC, then start AI Scaler Toolkit again.")
+
+
+def driver_too_old_devices(found: list[Device] | None = None,
+                           backend: str | None = None) -> list[Device]:
+    """The cards that are there and cannot be used because their driver is below the floor.
+
+    backend limits it to one build's cards ("cuda" or "xpu"), which is what an update cares
+    about: the card the installed environment was built for.
+    """
+    found = devices() if found is None else found
+    return [d for d in found if d.driver_too_old and (backend is None or d.backend == backend)]
 
 
 _cache: tuple[float, list[Device]] | None = None
