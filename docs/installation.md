@@ -15,7 +15,7 @@
 
 **GPU**：NVIDIA 需要 compute capability 7.5 以上（RTX 20、GTX 16 系列以後）以及 R580 以上的驅動；Intel Arc 與內顯也可以。只有 x64／x86_64 版本，沒有 ARM 版。
 
-**磁碟**：第一次啟動會下載約 6-10 GB（Python 套件與 GPU 執行環境）；請至少留 20 GB，再加上你要下載的模型。
+**磁碟**：第一次啟動會下載約 6-10 GB（Python 套件與 GPU 執行環境）；請至少留 20 GB，再加上你要下載的模型。Linux 還會安裝 vLLM，套件約 12 GB，下載快取大約同樣大（在 Intel GPU 上實測），設定時會要求 25 GB 可用空間。
 
 每個 release 頁面都列出兩個檔案的 SHA-256。Windows 安裝檔由 ADATA Technology Co., Ltd. 簽章。
 

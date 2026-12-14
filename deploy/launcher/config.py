@@ -28,9 +28,11 @@ SERVICE_HOST = "127.0.0.1"
 LLAMA_SERVER_PORT = 5001
 VLLM_PORT = 5000
 
-# Provisioning downloads a venv (~3.7 GB), the GPU build of torch (~2.7 GB) and the
-# llama binaries. Checked before starting rather than discovered halfway through.
-MIN_FREE_DISK_GB = 10
+# Provisioning downloads a venv (~3.7 GB on Windows), the GPU build of torch (~2.7 GB) and the
+# llama binaries. Checked before starting rather than discovered halfway through. Linux also
+# installs vLLM, and there the venv and the download cache each measured about 12 GB on an Intel
+# GPU (a first launch on 2026-12-14: 12.3 GB and 12.7 GB), so it asks for 25.
+MIN_FREE_DISK_GB = 10 if IS_WINDOWS else 25
 
 # Strata's own tree goes about 130 characters below its folder, and Windows stops at 260
 # unless long paths are on for the whole machine, so install_strata refuses a folder

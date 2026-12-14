@@ -59,7 +59,7 @@ Download the file for your platform from the [latest release](https://github.com
 | Windows 10/11 (x64) | `AIScalerToolkit-<version>-x64-Setup.exe` | Run it. No administrator rights needed |
 | Linux (x86_64, Ubuntu 24.04 or newer) | `AIScalerToolkit-<version>-x86_64.AppImage` | `chmod +x` it and run it |
 
-**You need**: an NVIDIA GPU with compute capability 7.5 or newer (RTX 20 / GTX 16 series and later) and driver 580 or newer, or an Intel Arc GPU or Intel iGPU; and about 20 GB of free disk. On Linux with a recent Intel GPU, add Intel's graphics package source first ([details](docs/installation.en.md#linux)).
+**You need**: an NVIDIA GPU with compute capability 7.5 or newer (RTX 20 / GTX 16 series and later) and driver 580 or newer, or an Intel Arc GPU or Intel iGPU; and about 20 GB of free disk (25 GB on Linux, which also installs vLLM). On Linux with a recent Intel GPU, add Intel's graphics package source first ([details](docs/installation.en.md#linux)).
 
 **The first launch** sets everything up: it installs the Python packages and the GPU runtime for your card (about 6-10 GB, 5-15 minutes) and a small starter model, then opens the chat. On Linux it asks once for your password to install system packages. Later starts take seconds.
 

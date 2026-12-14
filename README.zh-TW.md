@@ -59,7 +59,7 @@ Install AI Scaler Toolkit on this PC for me: https://github.com/ADATA-TRUSTA/AI-
 | Windows 10/11（x64） | `AIScalerToolkit-<版本>-x64-Setup.exe` | 執行它。不需要系統管理員權限 |
 | Linux（x86_64，Ubuntu 24.04 以上） | `AIScalerToolkit-<版本>-x86_64.AppImage` | `chmod +x` 後執行 |
 
-**需要**：compute capability 7.5 以上的 NVIDIA GPU（RTX 20／GTX 16 系列以後）與 580 以上的驅動，或 Intel Arc 顯示卡、Intel 內顯；以及約 20 GB 的磁碟空間。Linux 上用較新的 Intel GPU 時，要先加入 Intel 的顯示套件來源（[說明](docs/installation.md#linux)）。
+**需要**：compute capability 7.5 以上的 NVIDIA GPU（RTX 20／GTX 16 系列以後）與 580 以上的驅動，或 Intel Arc 顯示卡、Intel 內顯；以及約 20 GB 的磁碟空間（Linux 要 25 GB，因為還會安裝 vLLM）。Linux 上用較新的 Intel GPU 時，要先加入 Intel 的顯示套件來源（[說明](docs/installation.md#linux)）。
 
 **第一次啟動**會把所有東西裝好：安裝對應顯示卡的 Python 套件與 GPU 執行環境（約 6-10 GB、5-15 分鐘）和一個小的入門模型，然後開啟對話視窗。Linux 上會問一次密碼，用來安裝系統套件。之後啟動只要幾秒。
 

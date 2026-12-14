@@ -197,7 +197,10 @@ def _level_zero_present() -> bool:
 
 _LEVEL_ZERO_MISSING = (
     "The Intel compute runtime is not installed. The application offers to install it when it "
-    "starts; or run: sudo apt install libze1 libze-intel-gpu1 intel-opencl-icd"
+    "starts; or run: sudo apt install libze1 libze-intel-gpu1 intel-opencl-icd. A recent Intel "
+    "GPU (Lunar Lake, Panther Lake, Arc B-series) needs Intel's graphics package source first, "
+    "because the packages Ubuntu 24.04 ships are too old to see it: "
+    "sudo add-apt-repository -y ppa:kobuk-team/intel-graphics"
 )
 
 

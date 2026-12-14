@@ -15,7 +15,7 @@ Download the file for your platform from the GitHub [Releases](https://github.co
 
 **GPU**: NVIDIA needs compute capability 7.5 or newer (RTX 20, GTX 16 series and later) and an R580 or newer driver; Intel Arc and iGPUs work too. Only x64/x86_64 builds exist; there is no ARM build.
 
-**Disk**: the first launch downloads about 6-10 GB (Python packages and the GPU runtime); keep at least 20 GB free, plus room for the models you download.
+**Disk**: the first launch downloads about 6-10 GB (Python packages and the GPU runtime); keep at least 20 GB free, plus room for the models you download. On Linux, which also installs vLLM, the packages come to about 12 GB and the download cache to about as much again (measured on an Intel GPU), and setup asks for 25 GB free.
 
 Each release page lists the SHA-256 of both files. The Windows installer is signed by ADATA Technology Co., Ltd.
 

@@ -101,6 +101,16 @@ def test_a_missing_level_zero_is_not_an_old_driver(monkeypatch):
     assert not intel.usable and not intel.driver_too_old
 
 
+def test_a_missing_level_zero_names_the_package_source_a_recent_intel_gpu_needs(monkeypatch):
+    monkeypatch.setattr(config, "IS_WINDOWS", False)
+    monkeypatch.setattr(gpu, "_nvidia_devices", lambda: [])
+    monkeypatch.setattr(gpu, "_linux_adapters", lambda: [
+        {"Name": "Intel Corporation Panther Lake", "PNPDeviceID": "VEN_8086", "DriverVersion": ""}])
+    monkeypatch.setattr(gpu, "_level_zero_present", lambda: False)
+    intel = next(d for d in gpu.detect_devices() if d.vendor == "intel")
+    assert "ppa:kobuk-team/intel-graphics" in intel.note and "libze1" in intel.note
+
+
 # ------------------------------------------------------------------- the words
 
 
