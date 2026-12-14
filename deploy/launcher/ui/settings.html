@@ -386,7 +386,7 @@
           separately, in Components.</div>
         <div class="hint" style="margin-top: 8px">Each card keeps its own environment. Switching
           to one that is installed takes seconds. One that is not is installed first, which takes
-          <span class="setup-estimate">a while</span> and a few gigabytes, and the one in use is left alone, so an install that
+          <span class="setup-estimate">several minutes</span> and a few gigabytes, and the one in use is left alone, so an install that
           fails costs nothing. Your downloaded models are kept.</div>
         <div class="devices" id="accel-options"></div>
         <div class="control" style="margin-top:12px">
@@ -399,7 +399,7 @@
         <div>
           <div class="label">Reinstall the environment</div>
           <div class="hint">Removes the Python environment and GPU runtime and installs
-            them again — <span class="setup-estimate">a while</span>. Use this if the application starts but the
+            them again — <span class="setup-estimate">several minutes</span>. Use this if the application starts but the
             backend will not. Your downloaded models are kept.</div>
         </div>
         <div class="control">
@@ -654,7 +654,7 @@
     // ----------------------------------------------------------- graphics card
     // How long a download of the environment is said to take. The launcher owns the
     // wording (config.SETUP_TIME_ESTIMATE); this is what shows until get_state answers.
-    var setupEstimate = "a while, depending on your connection speed";
+    var setupEstimate = "several minutes, depending on your connection speed";
     var accelPicked = "";
     var accelState = null;     // what accelerator_state last said
     var accelSizes = null;     // bytes per installed environment, once they have been counted
