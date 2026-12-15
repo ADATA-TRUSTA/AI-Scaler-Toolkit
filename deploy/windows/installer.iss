@@ -21,7 +21,7 @@
 ; MIN_FREE_DISK_GB_WINDOWS so the two cannot disagree; this default is for a developer
 ; compiling the script by hand.
 #ifndef RequiredGB
-  #define RequiredGB 15
+  #define RequiredGB 10
 #endif
 
 #define AppName "AI Scaler Toolkit"

@@ -29,16 +29,16 @@ LLAMA_SERVER_PORT = 5001
 VLLM_PORT = 5000
 
 # Provisioning downloads a venv (~3.7 GB on Windows), the GPU build of torch (~2.7 GB) and the
-# llama binaries. A full CUDA install on Windows took about 13 GB of free space (venv 3.6 GB, uv
-# cache 11.8 GB, measured on 2026-12-14, 3 GB of it a Linux-only wheel setup_env no longer fetches),
-# so Windows asks for 15. Checked before starting rather than discovered halfway through. Linux also
-# installs vLLM, and there the venv and the download cache each measured about 12 GB on an Intel
+# llama binaries. A full CUDA install on Windows used 4.4 GB of free space at its peak (measured on
+# 2026-12-15 with uv sync --frozen, cold cache; the install folder, 4.0 GB, and the 3.6 GB uv cache share files), so
+# Windows asks for 10, more than twice that. Checked before starting rather than discovered
+# halfway through. Linux also installs vLLM, and there the venv and the download cache each measured about 12 GB on an Intel
 # GPU (a first launch on 2026-12-14: 12.3 GB and 12.7 GB), so it asks for 25.
 #
 # Two names, one per platform, because the Windows installer is built from them on any
 # machine (deploy/package/build_installer.py passes the Windows one to Inno Setup) and
 # must not depend on which OS ran the build. Everything else asks MIN_FREE_DISK_GB.
-MIN_FREE_DISK_GB_WINDOWS = 15
+MIN_FREE_DISK_GB_WINDOWS = 10
 MIN_FREE_DISK_GB_LINUX = 25
 MIN_FREE_DISK_GB = MIN_FREE_DISK_GB_WINDOWS if IS_WINDOWS else MIN_FREE_DISK_GB_LINUX
 
