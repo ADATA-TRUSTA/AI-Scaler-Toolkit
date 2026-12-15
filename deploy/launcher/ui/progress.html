@@ -278,6 +278,9 @@
   // is left running that the tray could offer.
   window.showFailure = function (title, message, logText, canOpenLog) {
     stopped = true;
+    // The heading says what the page was doing when it started ("Starting ..."), which is
+    // the opposite of what it now reports. The title below carries the specific reason.
+    document.getElementById("heading").textContent = "AI Scaler Toolkit";
     document.getElementById("step-name").textContent = title || "Setup stopped";
     document.getElementById("step-detail").textContent = "";
     document.getElementById("elapsed").textContent = "";

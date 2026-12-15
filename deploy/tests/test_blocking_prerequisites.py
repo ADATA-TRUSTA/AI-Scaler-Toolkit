@@ -1,6 +1,7 @@
 """A prerequisite that could not be installed ends in the failure screen, with a way out."""
 
 import importlib
+from pathlib import Path
 
 import pytest
 
@@ -62,3 +63,14 @@ def test_install_missing_attempts_nothing_when_something_else_blocks(monkeypatch
         "accelerator", "GPU", ok=False, required=True, detail="No GPU.")])
     _report, attempted = app._install_missing(mixed)
     assert attempted == []
+
+
+def test_the_failure_screen_replaces_the_starting_heading():
+    # The page opens under "Starting AI Scaler Toolkit"; a failure that left it there read as a
+    # start that was still going, above a message saying it had stopped.
+    html = (Path(__file__).resolve().parents[1] / "launcher" / "ui" / "progress.html").read_text(
+        encoding="utf-8"
+    )
+    body = html.split("window.showFailure = function", 1)[1].split("};", 1)[0]
+    assert 'getElementById("heading").textContent' in body
+    assert "Starting" not in body.split('getElementById("heading").textContent', 1)[1].split(";", 1)[0]
