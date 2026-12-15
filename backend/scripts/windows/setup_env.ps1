@@ -1115,13 +1115,8 @@ if ($env:TRUSTA_INSTALL_LLAMA) {
 }
 
 Set-Location $ProjectRoot
-# --frozen: install exactly what uv.lock records. A plain `uv sync` first re-checks the
-# lock, and for the Linux-only vLLM wheels that are pinned as direct URLs the check means
-# downloading them to read their metadata: a fresh CUDA install on Windows fetched about
-# 3 GB it can never use and spent minutes doing it. progress.py already estimates with
-# --frozen for the same reason. Keeping uv.lock current is a maintainer step (uv lock).
-Write-Host "[setup_env] uv sync --frozen --extra $Accel"
-uv sync --frozen --extra $Accel
+Write-Host "[setup_env] uv sync --extra $Accel"
+uv sync --extra $Accel
 # $ErrorActionPreference does not cover native commands in Windows PowerShell, so
 # without this the script walks straight past a failed sync and reports success. It
 # did: a first run under the installer's redirection-trust mitigation could not reach
@@ -1129,7 +1124,7 @@ uv sync --frozen --extra $Accel
 # print "Environment setup complete" over an environment with no packages in it. The
 # launcher believed it, and the failure only surfaced much later as a missing
 # interpreter. setup_env.sh gets this from `set -euo pipefail`; this is its equivalent.
-if ($LASTEXITCODE -ne 0) { Die "uv sync --frozen --extra $Accel failed (exit $LASTEXITCODE) - see the error above" }
+if ($LASTEXITCODE -ne 0) { Die "uv sync --extra $Accel failed (exit $LASTEXITCODE) - see the error above" }
 
 Resolve-TorchCrt
 

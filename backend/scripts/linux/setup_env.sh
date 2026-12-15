@@ -1022,14 +1022,11 @@ find_cuda_driver() {
 complete_wheel_toolkit() {
     local root="$1" lib="$1/lib" so base driver
     [[ -d "$lib" ]] || return 0
-    # -e is false for a link whose target is gone, as after a wheel upgrade removed the old
-    # version; plain `ln -s` then fails with "File exists" and leaves the link dangling, so
-    # replace it (-f), and never follow a directory link (-n).
-    [[ -e "$root/lib64" ]] || ln -sfn lib "$root/lib64" || true
+    [[ -e "$root/lib64" ]] || ln -s lib "$root/lib64" || true
     for so in "$lib"/lib*.so.*; do
         [[ -f "$so" ]] || continue
         base="${so%%.so.*}.so"
-        [[ -e "$base" ]] || ln -sfn "$(basename "$so")" "$base" || true
+        [[ -e "$base" ]] || ln -s "$(basename "$so")" "$base" || true
     done
 
     # CMake's FindCUDAToolkit builds its CUDA::cuda_driver target from an unversioned
