@@ -77,3 +77,11 @@ def test_timeout_overrides_are_read_when_the_module_loads():
     out = subprocess.run([sys.executable, "-c", code], cwd=DEPLOY, capture_output=True,
                          text=True, timeout=60)
     assert out.stdout.split() == ["42.0", "43.0", "44.0"], out.stderr
+
+
+def test_windows_env_setup_installs_from_the_lock_without_rechecking_it():
+    # A plain `uv sync` re-checks the lock and downloads the Linux-only vLLM wheels (pinned as
+    # direct URLs) to read their metadata: about 3 GB a CUDA install on Windows never uses.
+    script = (REPO / "backend" / "scripts" / "windows" / "setup_env.ps1").read_text(
+        encoding="utf-8")
+    assert re.search(r"^uv sync --frozen --extra \$Accel", script, re.M)
