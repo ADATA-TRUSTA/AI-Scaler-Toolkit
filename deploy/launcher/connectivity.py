@@ -19,7 +19,11 @@ would call a machine behind a proxy offline while every download on it worked.
 from __future__ import annotations
 
 import http.client
+import shutil
 import socket
+import ssl
+import subprocess
+import sys
 import urllib.error
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
@@ -97,7 +101,38 @@ class _IPv4HTTPSHandler(urllib.request.HTTPSHandler):
 _ipv4_opener = urllib.request.build_opener(_IPv4HTTPSHandler())
 
 
+def _certificate_failure(exc: OSError) -> bool:
+    """A TLS handshake that was made and then refused over a certificate it could not verify."""
+    return isinstance(exc, ssl.SSLCertVerificationError) \
+        or isinstance(getattr(exc, "reason", None), ssl.SSLCertVerificationError)
+
+
+def _reachable_through_the_system(url: str, timeout: int) -> bool:
+    """Ask Windows' own TLS stack, for a host Python could not verify.
+
+    A Windows that was installed a moment ago has only part of its root certificates; the
+    rest it fetches the first time something validates a chain through its own stack. Python
+    reads the store without asking, so on that machine all three hosts fail verification
+    although every one of them answers -- measured on a fresh Windows 11 VM: with the three
+    roots removed, Python failed all three with "unable to get issuer certificate" while
+    the `curl.exe` that ships with Windows got 200 from PyPI at once. Told "no internet
+    connection" there, a user would reasonably look for a network problem that is not there.
+    """
+    curl = shutil.which("curl.exe")
+    if sys.platform != "win32" or not curl:
+        return False
+    try:
+        done = subprocess.run(  # noqa: S603 - a fixed program and a url from HOSTS
+            [curl, "--head", "--silent", "--output", "NUL", "--max-time", str(timeout), url],
+            capture_output=True, timeout=timeout + 5, check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
 def _reachable(url: str) -> bool:
+    certificate_refused = False
     for timeout in _TIMEOUTS_SECONDS:
         for opener in (urllib.request.urlopen, _ipv4_opener.open):
             request = urllib.request.Request(url, method="HEAD",
@@ -110,8 +145,13 @@ def _reachable(url: str) -> bool:
                 return True
             except ValueError:
                 return False
-            except OSError:
+            except OSError as exc:
+                certificate_refused = certificate_refused or _certificate_failure(exc)
                 continue
+    if certificate_refused and _reachable_through_the_system(url, _TIMEOUTS_SECONDS[-1]):
+        log.info("%s answers through the system's TLS stack but its certificate chain could "
+                 "not be verified here; counted as reachable", url)
+        return True
     return False
 
 
