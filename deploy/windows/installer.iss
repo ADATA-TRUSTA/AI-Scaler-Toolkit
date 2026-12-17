@@ -378,6 +378,50 @@ begin
   RemoveIfExists(ExpandConstant('{app}'), 'what was left of the program directory');
 end;
 
+// Stop the application, and the service it started, before anything is deleted.
+//
+// Uninstalling does not close what is running: CloseApplications above is Setup's, and
+// the uninstaller has no equivalent. Measured on a machine with the service up,
+// /VERYSILENT exited 0 in six seconds, removed the uninstall entry, and left the
+// launcher and the backend running from a half-deleted folder -- port 8571 still
+// answering, twenty files in use and undeletable.
+//
+// First the polite way, the same request the tray's Quit makes: the launcher stops its
+// service, then lets go of its port, and --quit returns once it has (up to about two
+// and a half minutes -- stopping unloads a model first). Then, for whatever is still
+// running from the program directory -- a copy too old to understand --quit, a service
+// the launcher had adopted rather than started, a launcher that hung -- end it by path.
+// Not the uninstaller itself, which runs from this directory too.
+// Both are best effort: an uninstall that cannot stop something should still remove
+// everything else it can, and the files left are then the ones in use.
+procedure StopTheRunningApplication();
+var
+  Launcher: String;
+  AppDir: String;
+  Code: Integer;
+begin
+  AppDir := ExpandConstant('{app}');
+  Launcher := AppDir + '\{#LauncherExe}';
+  if FileExists(Launcher) then
+  begin
+    if Exec(Launcher, '--quit', AppDir, SW_HIDE, ewWaitUntilTerminated, Code) then
+      Log('--quit exited with ' + IntToStr(Code))
+    else
+      Log('could not run --quit: ' + SysErrorMessage(Code));
+  end;
+  // Single quotes in the path doubled, so a folder named O'Brien does not end the string.
+  StringChangeEx(AppDir, '''', '''''', True);
+  if Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
+      '-NoProfile -ExecutionPolicy Bypass -Command "Get-Process | Where-Object { $_.Path -and ' +
+      '$_.Path.StartsWith(''' + AppDir + '\'', [StringComparison]::OrdinalIgnoreCase) -and ' +
+      '$_.Name -notlike ''unins*'' } | ' +
+      'ForEach-Object { Stop-Process -Id $_.Id -Force -ErrorAction SilentlyContinue }"',
+      '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Log('ended what was left running from the program directory (exit ' + IntToStr(Code) + ')')
+  else
+    Log('could not look for programs still running: ' + SysErrorMessage(Code));
+end;
+
 procedure CurUninstallStepChanged(CurStep: TUninstallStep);
 begin
   if CurStep = usPostUninstall then
@@ -394,6 +438,12 @@ begin
 
   if CurStep <> usUninstall then
     Exit;
+
+  try
+    StopTheRunningApplication();
+  except
+    Log('stopping the running application failed: ' + GetExceptionMessage);
+  end;
 
   // Guarded, because an exception raised here is fatal to the uninstall: the program
   // directory, the shortcuts and the registry entry are all removed *after* this

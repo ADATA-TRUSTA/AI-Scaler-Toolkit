@@ -2288,7 +2288,18 @@ def headless() -> int:
     except OSError:
         log.exception("could not prepare a writable payload at %s", config.working_payload_dir())
 
-    if not single_instance.acquire(lambda: None, windowless=True):
+    quit_requested = threading.Event()
+
+    def ask_to_quit() -> None:
+        # What `--quit` (the uninstaller, the release pipeline) runs. Setup that is
+        # still running is stopped with it, since the loop below is only reached once
+        # the service is up; setup is resumable, so that costs nothing.
+        log.info("headless: asked to quit")
+        quit_requested.set()
+        with contextlib.suppress(Exception):
+            provision.cancel()
+
+    if not single_instance.acquire(lambda: None, on_quit=ask_to_quit, windowless=True):
         log.error("headless: another copy is already running")
         return 2
     maintenance.old_window_environment()
@@ -2357,7 +2368,8 @@ def headless() -> int:
     try:
         unanswered_since: float | None = None
         while True:
-            time.sleep(5)
+            if quit_requested.wait(5):
+                raise KeyboardInterrupt
             if service.is_running():
                 unanswered_since = None
                 continue
@@ -2370,6 +2382,7 @@ def headless() -> int:
     except KeyboardInterrupt:
         log.info("headless: stopping")
         service.stop()
+        single_instance.release()
         return 0
 
 
@@ -2382,6 +2395,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--headless", action="store_true",
                         help="set up and run the service with no window (release acceptance, "
                              "machines without a desktop)")
+    parser.add_argument("--quit", action="store_true",
+                        help="ask the copy that is running to quit, which stops the service it "
+                             "started, and wait until it has (what the uninstaller runs first)")
     parser.add_argument("--uninstall", action="store_true",
                         help="remove the environment, components, shortcuts and settings this "
                              "application installed (Linux; Windows has an uninstaller)")
@@ -2392,6 +2408,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.diagnose:
         return diagnose()
+
+    # Before everything else that starts something: this only talks to the copy that is
+    # running, and the uninstaller calls it with the program about to be deleted.
+    if args.quit:
+        result = single_instance.request_quit()
+        print(f"quit: {result}")
+        # "none" is success: the aim is that nothing is running. Only a copy that was
+        # asked and did not go, or one that did not understand, is a failure.
+        return 0 if result in ("none", "quit") else 1
 
     # Before the banner: the log file lives in the directory this removes.
     if args.uninstall:

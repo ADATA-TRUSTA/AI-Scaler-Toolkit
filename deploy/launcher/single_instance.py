@@ -206,6 +206,47 @@ def acquire(on_activate: Callable[[], None],
     return True
 
 
+# How long request_quit waits for the copy to finish: it stops the service first, which
+# unloads a model and waits for the port (STOP_SECONDS in service_manager), so it is
+# longer than a tray Quit looks like from the outside.
+QUIT_WAIT = 150.0
+
+
+def request_quit(wait: float = QUIT_WAIT) -> str:
+    """Ask the running copy to quit, and wait until it has.
+
+    Returns "none" when no copy is running, "quit" when one was asked and let go of the
+    port, "ignored" when something answered that does not do what "quit" asks (a copy
+    older than 0.1.3, or a program that is not ours), and "timeout" when it was asked
+    and was still there after `wait` seconds.
+
+    The port is the copy's last act: the tray's Quit stops the service first
+    (Launcher.shutdown) and only then releases it, so "the port is free" also means the
+    service it started is gone. What this cannot see is a service the copy had adopted
+    from an earlier launcher -- Quit leaves that one alone by design.
+
+    The uninstaller uses it before deleting files. Without it, removing the program
+    while it ran left the launcher and the service running from a half-deleted folder,
+    still holding port 8571.
+    """
+    try:
+        with socket.create_connection((HOST, PORT), timeout=_TIMEOUT) as client:
+            client.sendall(QUIT)
+            answer = client.recv(max(len(ACK), len(ACK_WINDOWLESS), len(BYE)))
+    except OSError:
+        return "none"
+    if answer not in (ACK, ACK_WINDOWLESS, BYE):
+        return "ignored"
+    deadline = time.monotonic() + wait
+    while time.monotonic() < deadline:
+        try:
+            socket.create_connection((HOST, PORT), timeout=0.5).close()
+        except OSError:
+            return "quit"
+        time.sleep(0.5)
+    return "timeout"
+
+
 def release() -> None:
     global _listener
     if _listener is not None:
