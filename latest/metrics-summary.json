@@ -1,16 +1,11 @@
 {
-  "generated_at": "2026-12-20T04:52:57.902Z",
+  "generated_at": "2026-12-21T05:28:16.073Z",
   "repository": "ADATA-TRUSTA/AI-Scaler-Toolkit",
   "traffic": {
     "views": {
-      "count": 118,
-      "uniques": 26,
+      "count": 124,
+      "uniques": 27,
       "views": [
-        {
-          "timestamp": "2026-12-05T00:00:00Z",
-          "count": 0,
-          "uniques": 0
-        },
         {
           "timestamp": "2026-12-06T00:00:00Z",
           "count": 7,
@@ -75,18 +70,18 @@
           "timestamp": "2026-12-18T00:00:00Z",
           "count": 31,
           "uniques": 7
+        },
+        {
+          "timestamp": "2026-12-19T00:00:00Z",
+          "count": 6,
+          "uniques": 1
         }
       ]
     },
     "clones": {
-      "count": 453,
-      "uniques": 204,
+      "count": 425,
+      "uniques": 176,
       "clones": [
-        {
-          "timestamp": "2026-12-05T00:00:00Z",
-          "count": 46,
-          "uniques": 40
-        },
         {
           "timestamp": "2026-12-06T00:00:00Z",
           "count": 33,
@@ -151,6 +146,11 @@
           "timestamp": "2026-12-18T00:00:00Z",
           "count": 61,
           "uniques": 21
+        },
+        {
+          "timestamp": "2026-12-19T00:00:00Z",
+          "count": 18,
+          "uniques": 14
         }
       ]
     }
@@ -158,7 +158,7 @@
   "releases": {
     "release_count": 8,
     "asset_count": 16,
-    "total_asset_downloads": 55,
+    "total_asset_downloads": 57,
     "items": [
       {
         "id": 481042887,
@@ -176,7 +176,7 @@
             "content_type": "application/x-msdownload",
             "size": 319725984,
             "state": "uploaded",
-            "download_count": 4,
+            "download_count": 6,
             "created_at": "2026-12-14T02:54:29Z",
             "updated_at": "2026-12-14T03:00:39Z",
             "browser_download_url": "https://github.com/ADATA-TRUSTA/AI-Scaler-Toolkit/releases/download/v0.4.0/AIScalerToolkit-0.4.0-x64-Setup.exe"
@@ -194,7 +194,7 @@
           }
         ],
         "asset_count": 2,
-        "total_asset_downloads": 6
+        "total_asset_downloads": 8
       },
       {
         "id": 456395182,
