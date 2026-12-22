@@ -101,3 +101,12 @@ def test_uninstaller_stops_the_application_before_it_deletes_anything():
     step = text[text.index("procedure CurUninstallStepChanged"):]
     assert step.index("StopTheRunningApplication();") < step.index(
         "CleanUpBeyondTheProgramDirectory();")
+
+
+def test_every_delete_question_defaults_to_no():
+    text = ISS.read_text(encoding="utf-8")
+    prompts = text.split("SuppressibleMsgBox(")[1:]
+    deletes = [p[:p.index(");")] for p in prompts if p.lstrip().startswith("'Also remove")]
+    assert len(deletes) == 3
+    for prompt in deletes:
+        assert "MB_YESNO or MB_DEFBUTTON2, IDNO" in prompt

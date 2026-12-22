@@ -280,7 +280,7 @@ begin
          Src + #13#10#13#10 +
          'These can be tens of gigabytes. Choose No to keep them: they are moved to ' +
          KeepDir + '.',
-         mbConfirmation, MB_YESNO, IDNO) = IDYES then
+         mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
     begin
       Log('removing ComfyUI ' + Names[I] + ' with the program directory');
       Continue;
@@ -340,7 +340,7 @@ begin
          StrataData + #13#10#13#10 +
          'This can be several gigabytes. Strata''s setup made it from the downloaded ' +
          'models, and makes it again the next time a model is loaded with Strata.',
-         mbConfirmation, MB_YESNO, IDNO) <> IDYES;
+         mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) <> IDYES;
   if KeepStrataData then
   begin
     Log('keeping Strata''s data at ' + StrataData);
@@ -363,7 +363,7 @@ begin
          'These can be several tens of gigabytes. Other tools on this machine may ' +
          'use the same cache, and keeping them means a reinstall does not download ' +
          'them again.',
-         mbConfirmation, MB_YESNO, IDNO) = IDYES then
+         mbConfirmation, MB_YESNO or MB_DEFBUTTON2, IDNO) = IDYES then
       RemoveIfExists(ModelCache, 'model cache')
     else
       Log('keeping the model cache at ' + ModelCache);
