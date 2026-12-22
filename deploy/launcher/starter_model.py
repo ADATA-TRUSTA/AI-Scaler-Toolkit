@@ -26,6 +26,7 @@ Three rules:
 from __future__ import annotations
 
 import json
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -173,13 +174,19 @@ def _progress(task: dict, starter: Starter) -> tuple[str, float | None]:
     return f"{starter.display} · {_gb(done)} of {_gb(total)}", done / total
 
 
-def fetch(port: int, on_update: Callable[[str, float | None, int], None]) -> str | None:
+def fetch(port: int, on_update: Callable[[str, float | None, int], None],
+          cancelled: threading.Event | None = None) -> str | None:
     """Make sure the starter model is registered. Returns a note for the user, or None.
 
     on_update(detail, fraction, elapsed_seconds) is called while waiting; fraction is
     None until there is something to measure. The note is set when the interface
     opens without the model, saying why and what happens next.
+
+    Setting cancelled ends the wait at once. It is what Quit sets: the wait runs on a
+    thread the process does not exit without, and once the service has been stopped
+    no poll ever reports the download finished.
     """
+    cancelled = cancelled or threading.Event()
     if state.get("starter_model"):
         return None
 
@@ -233,7 +240,9 @@ def fetch(port: int, on_update: Callable[[str, float | None, int], None]) -> str
                      starter.label, elapsed)
             return (f"{starter.label} is still downloading. It will appear under Models "
                     "when it finishes.")
-        time.sleep(_POLL_SECONDS)
+        if cancelled.wait(_POLL_SECONDS):
+            log.info("no longer waiting for %s: the application is quitting", starter.label)
+            return None
 
     status = task.get("status")
     if status == "completed":

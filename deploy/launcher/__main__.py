@@ -1856,10 +1856,14 @@ class Launcher:
                     self.service.port,
                     lambda detail, fraction, elapsed: self._set_step(
                         "Downloading a starter model", fraction, detail, elapsed),
+                    cancelled=self._quitting,
                 )
             except Exception:
                 log.exception("the starter model step failed; carrying on without it")
                 note = None
+            if self._quitting.is_set():
+                # The windows are gone, so there is nothing left to load or announce.
+                return
             if note:
                 self._set_step("Starter model", None, note, 0)
                 time.sleep(DONE_PAUSE_SECONDS * 2)
