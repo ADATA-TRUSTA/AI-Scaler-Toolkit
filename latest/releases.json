@@ -1,7 +1,7 @@
 {
   "release_count": 8,
   "asset_count": 16,
-  "total_asset_downloads": 57,
+  "total_asset_downloads": 59,
   "items": [
     {
       "id": 481042887,
@@ -19,7 +19,7 @@
           "content_type": "application/x-msdownload",
           "size": 319725984,
           "state": "uploaded",
-          "download_count": 6,
+          "download_count": 8,
           "created_at": "2026-12-14T02:54:29Z",
           "updated_at": "2026-12-14T03:00:39Z",
           "browser_download_url": "https://github.com/ADATA-TRUSTA/AI-Scaler-Toolkit/releases/download/v0.4.0/AIScalerToolkit-0.4.0-x64-Setup.exe"
@@ -37,7 +37,7 @@
         }
       ],
       "asset_count": 2,
-      "total_asset_downloads": 8
+      "total_asset_downloads": 10
     },
     {
       "id": 456395182,
