@@ -1,21 +1,11 @@
 {
-  "generated_at": "2026-12-26T05:45:57.811Z",
+  "generated_at": "2026-12-27T05:37:11.277Z",
   "repository": "ADATA-TRUSTA/AI-Scaler-Toolkit",
   "traffic": {
     "views": {
-      "count": 531,
-      "uniques": 33,
+      "count": 530,
+      "uniques": 35,
       "views": [
-        {
-          "timestamp": "2026-12-11T00:00:00Z",
-          "count": 6,
-          "uniques": 3
-        },
-        {
-          "timestamp": "2026-12-12T00:00:00Z",
-          "count": 0,
-          "uniques": 0
-        },
         {
           "timestamp": "2026-12-13T00:00:00Z",
           "count": 0,
@@ -75,23 +65,23 @@
           "timestamp": "2026-12-24T00:00:00Z",
           "count": 4,
           "uniques": 2
+        },
+        {
+          "timestamp": "2026-12-25T00:00:00Z",
+          "count": 2,
+          "uniques": 2
+        },
+        {
+          "timestamp": "2026-12-26T00:00:00Z",
+          "count": 3,
+          "uniques": 2
         }
       ]
     },
     "clones": {
-      "count": 438,
-      "uniques": 153,
+      "count": 428,
+      "uniques": 152,
       "clones": [
-        {
-          "timestamp": "2026-12-11T00:00:00Z",
-          "count": 4,
-          "uniques": 4
-        },
-        {
-          "timestamp": "2026-12-12T00:00:00Z",
-          "count": 32,
-          "uniques": 20
-        },
         {
           "timestamp": "2026-12-13T00:00:00Z",
           "count": 35,
@@ -150,6 +140,16 @@
         {
           "timestamp": "2026-12-24T00:00:00Z",
           "count": 72,
+          "uniques": 10
+        },
+        {
+          "timestamp": "2026-12-25T00:00:00Z",
+          "count": 14,
+          "uniques": 10
+        },
+        {
+          "timestamp": "2026-12-26T00:00:00Z",
+          "count": 12,
           "uniques": 10
         }
       ]
