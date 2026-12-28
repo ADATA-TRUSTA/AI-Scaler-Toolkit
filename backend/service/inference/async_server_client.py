@@ -185,9 +185,16 @@ def client_for_config(config: InferenceConfig, *, model: str | None = None) -> "
                 or getattr(config, "model_path", None)
                 or getattr(config, "model_name", None)
             )
+        elif engine == InferenceEngine.STRATA:
+            # Since upstream 0.2.20, Strata's check_model 404s a name that looks like
+            # one of its catalog ids (e.g. starts with "qwen3.8-flash-next") but is
+            # not the served one. A model added from a local file is named after its
+            # GGUF ("Qwen3.8-Flash-Next-Gyro-S-TQ1_0") while Strata serves the id its
+            # setup chose ("qwen3.8-flash-next-gyro-gyro-s"). Leave it unset so
+            # resolve_model reads the served id from /v1/models once per load.
+            model = None
         else:
-            # llama.cpp's server ignores the model field; keep model_name for
-            # Qwen detection in the thinking-tag / reasoning logic.
+            # llama.cpp's server ignores the model field.
             model = getattr(config, "model_name", None)
     return AsyncServerClient(
         endpoint["base_url"],

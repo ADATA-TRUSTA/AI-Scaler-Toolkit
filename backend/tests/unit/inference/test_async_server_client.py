@@ -432,10 +432,57 @@ def test_client_for_config_vllm_model_prefers_served_name(monkeypatch):
     monkeypatch.setattr(asc, "VLLM_SERVED_MODEL_NAME", "served-alias")
     assert client_for_config(cfg)._model == "served-alias"
 
-    # llama-server keeps model_name (llama.cpp ignores the model field, and
-    # Qwen detection relies on the name)
+    # llama-server keeps model_name (llama.cpp ignores the model field)
     llama_client = client_for_config(_llama_config(model_name="gguf-name", model_path="/x.gguf"))
     assert llama_client._model == "gguf-name"
+
+
+@pytest.mark.parametrize(
+    ("model_name", "served"),
+    [
+        # A model added from a local file is named after its GGUF; Strata >= 0.2.20
+        # 404s these names (model_not_found), seen on an Arc B390 notebook.
+        ("Qwen3.8-Flash-Next-Gyro-S-TQ1_0", "qwen3.8-flash-next-gyro-gyro-s"),
+        ("Qwen3.8-Flash-Next-GSQ-RCO-IQ3_XXS", "qwen3.8-flash-next-iq3_xxs"),
+        # A model downloaded through AST is named after its HF repo.
+        ("orcarouter/Qwen3.8-Flash-Next-Uncensored-GGUF", "qwen3.8-flash-next-uncensored-iq3_xxs"),
+    ],
+)
+def test_client_for_config_strata_sends_the_served_model_id(model_name, served):
+    cfg = SimpleNamespace(
+        engine=InferenceEngine.STRATA, model_name=model_name, model_path="/m/model.gguf"
+    )
+    client = client_for_config(cfg)
+    assert client._model is None
+
+    sent = []
+    listed = []
+
+    def handler(kwargs):
+        sent.append(kwargs["model"])
+        return _Stream([_Event([_Choice(delta=_Delta(content="a"))], usage=_Usage(1, 1, 2))])
+
+    fake = _FakeClient(handler)
+
+    async def list_models(timeout=None):
+        listed.append(timeout)
+        return SimpleNamespace(data=[SimpleNamespace(id=served)])
+
+    fake.models = SimpleNamespace(list=list_models)
+    client.client = fake
+
+    async def run():
+        for _ in range(2):
+            async for _item in client.generate_stream(
+                [{"role": "user", "content": "hi"}], {"total_timeout": 5}
+            ):
+                pass
+
+    asyncio.run(run())
+    # Every request carries the id Strata serves, never the registry name, and
+    # /v1/models is read once for the client's lifetime (one load).
+    assert sent == [served, served]
+    assert len(listed) == 1
 
 
 # ----------------------------- stubbed client -----------------------------
