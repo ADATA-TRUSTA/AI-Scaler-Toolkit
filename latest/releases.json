@@ -1,8 +1,44 @@
 {
-  "release_count": 8,
-  "asset_count": 16,
-  "total_asset_downloads": 61,
+  "release_count": 9,
+  "asset_count": 18,
+  "total_asset_downloads": 69,
   "items": [
+    {
+      "id": 500566142,
+      "name": "v0.4.1",
+      "tag_name": "v0.4.1",
+      "draft": false,
+      "prerelease": false,
+      "created_at": "2026-12-28T08:34:35Z",
+      "published_at": "2026-12-28T08:43:12Z",
+      "html_url": "https://github.com/ADATA-TRUSTA/AI-Scaler-Toolkit/releases/tag/v0.4.1",
+      "assets": [
+        {
+          "name": "AIScalerToolkit-0.4.1-x64-Setup.exe",
+          "label": "",
+          "content_type": "application/x-msdownload",
+          "size": 319741808,
+          "state": "uploaded",
+          "download_count": 4,
+          "created_at": "2026-12-28T08:34:46Z",
+          "updated_at": "2026-12-28T08:40:47Z",
+          "browser_download_url": "https://github.com/ADATA-TRUSTA/AI-Scaler-Toolkit/releases/download/v0.4.1/AIScalerToolkit-0.4.1-x64-Setup.exe"
+        },
+        {
+          "name": "AIScalerToolkit-0.4.1-x86_64.AppImage",
+          "label": "",
+          "content_type": "application/octet-stream",
+          "size": 599501304,
+          "state": "uploaded",
+          "download_count": 2,
+          "created_at": "2026-12-28T08:34:46Z",
+          "updated_at": "2026-12-28T08:43:11Z",
+          "browser_download_url": "https://github.com/ADATA-TRUSTA/AI-Scaler-Toolkit/releases/download/v0.4.1/AIScalerToolkit-0.4.1-x86_64.AppImage"
+        }
+      ],
+      "asset_count": 2,
+      "total_asset_downloads": 6
+    },
     {
       "id": 481042887,
       "name": "v0.4.0",
@@ -19,7 +55,7 @@
           "content_type": "application/x-msdownload",
           "size": 319725984,
           "state": "uploaded",
-          "download_count": 10,
+          "download_count": 12,
           "created_at": "2026-12-14T02:54:29Z",
           "updated_at": "2026-12-14T03:00:39Z",
           "browser_download_url": "https://github.com/ADATA-TRUSTA/AI-Scaler-Toolkit/releases/download/v0.4.0/AIScalerToolkit-0.4.0-x64-Setup.exe"
@@ -37,7 +73,7 @@
         }
       ],
       "asset_count": 2,
-      "total_asset_downloads": 12
+      "total_asset_downloads": 14
     },
     {
       "id": 456395182,
